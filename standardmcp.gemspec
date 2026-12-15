@@ -8,9 +8,9 @@ Gem::Specification.new do |spec|
   spec.email         = ["ben.ehmke@jll.com"]
   spec.homepage      = "https://github.com/jello-works/standardmcp"
   spec.summary       = %q{Expose StandardAPI resources as MCP tools}
-  spec.description   = %q{StandardMCP exposes StandardAPI controller actions as Model Context Protocol (MCP) tools, dispatching in-process so ACLs, masks, excludes and rendering are reused.}
+  spec.description   = %q{StandardMCP exposes StandardAPI controller actions as Model Context Protocol (MCP) tools, dispatching in-process so Policies, masks and rendering are reused.}
 
-  spec.required_ruby_version = '>= 3.2'
+  spec.required_ruby_version = '>= 3.3'
 
   spec.extra_rdoc_files = %w(README.md)
   spec.rdoc_options.concat ['--main', 'README.md']

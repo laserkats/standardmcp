@@ -1,68 +1,81 @@
 require 'standard_mcp/test_helper'
 
-# Narrow ACL: operators listed for some keys, a filter_on key, a key the model
-# doesn't know, associations, and an association to order through.
+# A narrow Policy: operators listed for some keys, a filter_on key, a key the
+# model doesn't know, associations, and an association to order through.
 class QueryDocNarrowController < ApplicationController
   def self.model
     Property
   end
 
-  def property_wheres
-    [{ name: [:eq, :in] }, { size: [:gt, :not] }, :kind, :account, :photos, :search, :anything, :available]
-  end
-
-  def property_orders
-    [:id, :size, :account]
-  end
-
-  def property_includes
-    [:account, :photos]
+  TestPolicies.use(self, Property, StandardAPI::Policy) do
+    attributes :id, :size, orderable: true
+    attribute :name, filterable: [:eq, :in]
+    attribute :size, filterable: [:gt, :not]
+    attributes :kind, :available, filterable: true
+    association :account, filterable: true, orderable: true
+    association :photos, filterable: true
+    filterable :search, :anything
   end
 end
 
 # Definitions that depend on the where: records of a group carry attributes the
-# others don't.
+# others don't. The app's Policy declares them with an attributes_for keyed on
+# params[:where], and labels the groups itself with only_in and types, which it
+# adds to the definitions (a Policy attribute takes no such option).
 class QueryDocGroupedController < ApplicationController
   def self.model
     Property
   end
 
-  def property_wheres
-    [:id, :x, :y, :z]
-  end
+  GROUPS = {
+    'x' => { types: { 'Group A' => 'integer', 'Group B' => 'string' } },
+    'y' => { only_in: ['Group A'] },
+    'z' => { only_in: ['Group B'] }
+  }.freeze
 
-  def property_orders
-    [:id, :x]
-  end
+  TestPolicies.use(self, Property, StandardAPI::Policy) do
+    attribute :id, filterable: true, orderable: true
+    filterable :x, :y, :z
 
-  # The app's `schemas` hook, which reads params[:where], labels the groups
-  # itself with only_in and types.
-  def schemas_for(model)
-    where = params[:where]
-    ids = where.is_a?(ActionController::Parameters) && where.dig('id', 'in')
-    return [{ name: 'id', type: 'integer' }, { name: 'z', type: 'boolean', comment: 'Only this one.' }] unless ids
+    attributes_for :grouped do |grouped|
+      if grouped
+        attribute :x, :string, orderable: true
+        attribute :y, :string, comment: 'A y.'
+        attribute :z, :boolean
+      else
+        attribute :z, :boolean, comment: 'Only this one.'
+      end
+    end
 
-    [
-      { name: 'id', type: 'integer' },
-      { name: 'x', types: { 'Group A' => 'integer', 'Group B' => 'string' } },
-      { name: 'y', type: 'string', comment: 'A y.', only_in: ['Group A'] },
-      { name: 'z', type: 'boolean', only_in: ['Group B'] }
-    ]
+    def definitions(defaults, record)
+      return super unless grouped
+
+      super.map do |definition|
+        labels = QueryDocGroupedController::GROUPS.fetch(definition[:name], {})
+        labels[:types] ? definition.except(:type).merge(labels) : definition.merge(labels)
+      end
+    end
+
+    private
+
+    def grouped
+      where = params[:where]
+      where.is_a?(ActionController::Parameters) && where.dig('id', 'in').present?
+    end
   end
 end
 
-# The ACL permits a definition and a column the definitions leave out.
+# The Policy makes a definition and a column filterable, and declares one it
+# doesn't make filterable.
 class QueryDocPartialController < ApplicationController
   def self.model
     Property
   end
 
-  def property_wheres
-    [:id, :size, :custom]
-  end
-
-  def schemas_for(model)
-    [{ name: 'id', type: 'integer' }, { name: 'custom', type: 'datetime', comment: 'Custom stamp.' }, { name: 'hidden_by_acl', type: 'string' }]
+  TestPolicies.use(self, Property, StandardAPI::Policy) do
+    attributes :id, :size, filterable: true
+    attribute :custom, :datetime, comment: 'Custom stamp.', filterable: true
+    attribute :not_filterable, :string
   end
 end
 
@@ -126,7 +139,7 @@ class SchemaQueryDocumentTest < ActiveSupport::TestCase
 
   # --- where keys
 
-  test "the keys are the attributes the ACL wheres permit, with type, comment and enum" do
+  test "the keys are the attributes the Policy makes filterable, with type, comment and enum" do
     document = doc
 
     assert_equal %w[id account_id name size description kind available built_on listed_at rent tags metadata created_at updated_at],
@@ -141,8 +154,13 @@ class SchemaQueryDocumentTest < ActiveSupport::TestCase
     assert_equal 'decimal', key(document, 'rent')['type']
   end
 
-  test "a column the ACL wheres don't permit is not listed" do
-    klass = Class.new(QueryDocNarrowController) { def property_wheres = [:id, :name] }
+  test "a column the Policy doesn't make filterable is not listed" do
+    klass = Class.new(QueryDocNarrowController) do
+      TestPolicies.use(self, Property, StandardAPI::Policy) do
+        attributes :id, :name, filterable: true
+        attribute :size
+      end
+    end
     document = doc(klass)
 
     assert_equal %w[id name], keys(document)
@@ -152,9 +170,11 @@ class SchemaQueryDocumentTest < ActiveSupport::TestCase
   test "hidden columns are absent from where and order" do
     klass = Class.new(ApplicationController) do
       def self.model = Photo
-      def photo_orders = [:id, :caption, :internal_path]
-      def photo_wheres = [:id, :caption, :internal_path]
-      def photo_excludes(_record) = { internal_path: true }
+      TestPolicies.use(self, Photo, StandardAPI::Policy) do
+        attributes :id, :caption, orderable: true, filterable: true
+        # Hidden from the model, so neither orderable nor filterable.
+        attribute :internal_path, if: -> { record&.persisted? }, orderable: true, filterable: true
+      end
     end
     controller = StandardMCP::Registry.controller_for(klass, request_for)
     document = StandardMCP::Schema::QueryDocument.for(controller, name: 'photos', actions: [:index])
@@ -191,10 +211,13 @@ class SchemaQueryDocumentTest < ActiveSupport::TestCase
     assert_equal %w[name resource], doc['where']['associations'].first.keys
   end
 
-  test "an association permitted by wheres is listed whether or not it can be included" do
+  test "an association the Policy makes filterable is listed whether or not it can be included" do
     klass = Class.new(QueryDocNarrowController) do
-      def property_wheres = [:id, :photos]
-      def property_includes = [:account]
+      TestPolicies.use(self, Property, StandardAPI::Policy) do
+        attribute :id, filterable: true
+        association :account
+        filterable :photos
+      end
     end
 
     assert_equal [{ 'name' => 'photos', 'resource' => 'gallery' }], doc(klass)['where']['associations']
@@ -228,17 +251,17 @@ class SchemaQueryDocumentTest < ActiveSupport::TestCase
     refute operators.key?('jsonb')
   end
 
-  test "a key doesn't carry operators unless the ACL lists them" do
+  test "a key doesn't carry operators unless the Policy lists them" do
     document = doc
 
     document['where']['keys'].each { |k| refute k.key?('operators'), k['name'] }
   end
 
-  test "a key whose ACL entry lists operators carries them, in the names of its type" do
+  test "a key whose Policy entry lists operators carries them, in the names of its type" do
     document = doc(QueryDocNarrowController)
 
     assert_equal %w[eq in], key(document, 'name')['operators']
-    # not is allowed by the neq the ACL lists
+    # not is allowed by the neq the Policy lists
     assert_equal %w[not gt], key(document, 'size')['operators']
     refute key(document, 'kind').key?('operators')
   end
@@ -266,7 +289,10 @@ class SchemaQueryDocumentTest < ActiveSupport::TestCase
     assert_includes doc['where']['rules'], 'Array operators take lists.'
     assert_includes doc['where']['rules'], 'For json, eq and not take null only.'
 
-    rules = doc(Class.new(QueryDocNarrowController) { def property_wheres = [:id, :size] })['where']['rules']
+    klass = Class.new(QueryDocNarrowController) do
+      TestPolicies.use(self, Property, StandardAPI::Policy) { attributes :id, :size, filterable: true }
+    end
+    rules = doc(klass)['where']['rules']
     refute_includes rules, 'ts_match'
     refute_includes rules, 'json'
     refute_includes rules, 'nest them under'
@@ -274,7 +300,7 @@ class SchemaQueryDocumentTest < ActiveSupport::TestCase
 
   # --- order
 
-  test "order keys are the ACL orders, with their types" do
+  test "order keys are what the Policy makes orderable, with their types" do
     order = doc['order']
 
     assert_equal [{ 'name' => 'id', 'type' => 'integer' }, { 'name' => 'name', 'type' => 'string' },
@@ -284,7 +310,7 @@ class SchemaQueryDocumentTest < ActiveSupport::TestCase
     refute order.key?('associations')
   end
 
-  test "an association in the ACL orders is named with its resource" do
+  test "an association the Policy makes orderable is named with its resource" do
     order = doc(QueryDocNarrowController)['order']
 
     assert_equal %w[id size], order['keys'].map { |k| k['name'] }
@@ -294,7 +320,7 @@ class SchemaQueryDocumentTest < ActiveSupport::TestCase
 
   # --- include
 
-  test "include lists the associations the ACL includes, with kind and resource" do
+  test "include lists the associations the Policy declares, with kind and resource" do
     assert_equal [{ 'name' => 'account', 'kind' => 'belongs_to', 'resource' => 'accounts' },
       { 'name' => 'photos', 'kind' => 'has_many', 'resource' => 'gallery' }], doc['include']
     assert_equal [{ 'name' => 'properties', 'kind' => 'has_many', 'resource' => 'properties' }], doc(AccountsController)['include']
@@ -308,14 +334,21 @@ class SchemaQueryDocumentTest < ActiveSupport::TestCase
     assert_equal [{ 'name' => 'account', 'kind' => 'belongs_to' }, { 'name' => 'photos', 'kind' => 'has_many' }], doc(links: {})['include']
   end
 
-  test "include is absent when the ACL includes nothing" do
-    klass = Class.new(QueryDocNarrowController) { def property_includes = [] }
+  test "include is absent when the Policy declares no association" do
+    klass = Class.new(QueryDocNarrowController) do
+      TestPolicies.use(self, Property, StandardAPI::Policy) { attributes :id, filterable: true }
+    end
 
     refute doc(klass).key?('include')
   end
 
-  test "an association hidden by excludes is not included" do
-    klass = Class.new(QueryDocNarrowController) { def property_excludes(_record) = { photos: true } }
+  test "an association a condition hides from the model is not included" do
+    klass = Class.new(QueryDocNarrowController) do
+      TestPolicies.use(self, Property, StandardAPI::Policy) do
+        association :account
+        association :photos, if: -> { record&.persisted? }
+      end
+    end
 
     assert_equal %w[account], doc(klass)['include'].map { |a| a['name'] }
   end
@@ -365,11 +398,12 @@ class SchemaQueryDocumentTest < ActiveSupport::TestCase
 
   # --- definitions that depend on the where
 
-  test "schemas_for is asked once, for the where the agent will use" do
+  test "the Policy's definitions are asked once, for the where the agent will use" do
     where = { 'id' => { 'in' => [1, 2] } }
-    klass = Class.new(QueryDocGroupedController) { def property_wheres = [:x] }
+    klass = Class.new(QueryDocGroupedController)
+    policy = TestPolicies.use(klass, Property, StandardAPI::Policy) { filterable :x }
     controller = StandardMCP::Registry.controller_for(klass, request_for)
-    klass.any_instance.expects(:schemas_for).once.with(Property).returns([{ name: 'x', type: 'integer' }])
+    policy.any_instance.expects(:definitions).once.returns([{ name: 'x', type: 'integer' }])
 
     document = StandardMCP::Schema::QueryDocument.for(controller, name: 'properties', actions: READS, where: where)
 
@@ -377,9 +411,10 @@ class SchemaQueryDocumentTest < ActiveSupport::TestCase
   end
 
   test "a document built from definitions the caller already has asks no more" do
-    klass = Class.new(QueryDocGroupedController) { def property_wheres = [:x] }
+    klass = Class.new(QueryDocGroupedController)
+    policy = TestPolicies.use(klass, Property, StandardAPI::Policy) { filterable :x }
     controller = StandardMCP::Registry.controller_for(klass, request_for)
-    klass.any_instance.expects(:schemas_for).never
+    policy.any_instance.expects(:definitions).never
     definitions = StandardMCP::Schema::Definitions::Result.new(entries: [{ 'name' => 'x', 'type' => 'integer' }])
 
     document = StandardMCP::Schema::QueryDocument.for(controller, name: 'properties', actions: READS, definitions: definitions)
@@ -390,7 +425,7 @@ class SchemaQueryDocumentTest < ActiveSupport::TestCase
   test "without a where the definitions are those of no where" do
     document = doc(QueryDocGroupedController)
 
-    # x and y are permitted by the ACL but not defined for no where: only names.
+    # x and y are filterable but not declared for no where: only names.
     assert_equal %w[id z x y], keys(document)
     assert_equal({ 'name' => 'z', 'type' => 'boolean', 'description' => 'Only this one.' }, key(document, 'z'))
     assert_equal({ 'name' => 'x' }, key(document, 'x'))
@@ -423,9 +458,9 @@ class SchemaQueryDocumentTest < ActiveSupport::TestCase
       { 'name' => 'x', 'types' => { 'Group A' => 'integer', 'Group B' => 'string' } }], order['keys']
   end
 
-  test "a definition the ACL doesn't permit is not a key" do
-    assert_equal %w[id custom size], keys(doc(QueryDocPartialController))
-    refute_includes JSON.generate(doc(QueryDocPartialController)), 'hidden_by_acl'
+  test "a definition the Policy doesn't make filterable is not a key" do
+    assert_equal %w[id size custom], keys(doc(QueryDocPartialController))
+    refute_includes JSON.generate(doc(QueryDocPartialController)), 'not_filterable'
   end
 
   test "a permitted column the definitions leave out is still a key, typed from the column" do

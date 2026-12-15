@@ -44,7 +44,7 @@ module StandardMCP
     # How many association levels the `where` schema nests: 0 offers only the
     # model's own columns, 1 (the default) adds the columns of its permitted
     # includes, 2 theirs in turn, and so on. Always bounded by what the
-    # model's ACL `includes` permits; `include` itself is not limited.
+    # model's Policy lets a request include; `include` itself is not limited.
     # Only used when `input_schema_depth` is 'deep' (nested records of a write
     # are typed to any depth, cycles aside).
     attr_accessor :where_depth
@@ -61,11 +61,11 @@ module StandardMCP
     # 'deep' (opt-in): the typed schemas. `where` is fully typed (a filter
     # definition per column type, inline enums, nested association columns
     # bounded by `where_depth`) but only offers the keys and operators the
-    # ACL's `wheres` permit, and the MCP server rejects a bad filter by schema
-    # validation. The nested records of create and update are typed from their
-    # own ACL too. Deep types real columns only: attributes that depend on the
-    # where (the ACL's `schemas` hook) are not in it, and `tools/list`
-    # grows with the models.
+    # model's Policy makes filterable, and the MCP server rejects a bad filter
+    # by schema validation. The nested records of create and update are typed
+    # from their own Policy too. Deep types real columns only: attributes that
+    # depend on the where (an `attributes_for` keyed on it) are not in it, and
+    # `tools/list` grows with the models.
     #
     # Accepts a String or Symbol.
     attr_reader :input_schema_depth

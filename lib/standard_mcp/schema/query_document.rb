@@ -6,12 +6,12 @@ module StandardMCP
     # schema resource return it, as one compact JSON document for an LLM to
     # read (no JSON Schema keywords; empty values and false flags are left out).
     #
-    # The keys of `where` are what the ACL's `wheres` permit, which are
-    # attributes (columns, or the where-dependent definitions of the ACL's
-    # `schemas` hook), `filter_on` filters and other names
-    # permitted as they are. A column the ACL doesn't permit can't be filtered
-    # on and isn't listed. Operators are given once per type; a key whose ACL
-    # entry lists operators carries its own list. Associations are named with the
+    # The keys of `where` are what the model's Policy makes filterable, which
+    # are attributes (columns, or what an `attributes_for` declares for the
+    # where), `filter_on` filters and other names permitted as they are
+    # (`filterable :name`). A column the Policy doesn't make filterable can't
+    # be filtered on and isn't listed. Operators are given once per type; a
+    # key whose Policy entry lists operators carries its own list. Associations are named with the
     # resource behind them and nothing more: to see an association's keys, describe
     # that resource.
     #
@@ -53,6 +53,8 @@ module StandardMCP
         def for(controller, name:, actions:, links: {}, where: nil, definitions: nil)
           model = controller.class.model
           definitions ||= Definitions.for(controller, model, where)
+          # Asked for the where, as the definitions are.
+          controller = definitions.controller || controller
 
           {
             'resource' => name,
@@ -200,8 +202,11 @@ module StandardMCP
 
         # --- include
 
+        # Associations, and computed methods (which have no resource).
         def include_section(controller, model, links)
-          Input.includes(controller).keys.filter_map { |name| Query.association_entry(model, name, links) }
+          Input.includes(controller).keys.map do |name|
+            Query.association_entry(model, name, links) || { 'name' => name, 'kind' => 'computed' }
+          end
         end
       end
     end

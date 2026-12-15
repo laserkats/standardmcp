@@ -1,9 +1,10 @@
 module StandardMCP
   module Schema
-    # What a caller may query on a model, as StandardAPI will check it: the
-    # ACL's `wheres` (keys, and optionally the operators allowed on each), read
-    # the way StandardAPI's own check reads them. Shared by QueryDocument, which
-    # describes it, and Where, which validates calls against it.
+    # What a caller may query on a model, as StandardAPI will check it: what
+    # the model's Policy declares `filterable` (keys, and optionally the
+    # operators allowed on each), read the way StandardAPI's own check reads
+    # it. Shared by QueryDocument, which describes it, and Where, which
+    # validates calls against it.
     module Query
       # How an association reads in the documents.
       KINDS = {
@@ -14,14 +15,15 @@ module StandardMCP
       }.freeze
 
       class << self
-        # The ACL `wheres` for +model+, normalized by StandardAPI:
+        # What the model's Policy makes filterable for the caller,
+        # `record_policy(model).filterable` with String keys:
         # `{ 'key' => :all | ['eq', 'in', ...] }`, canonical operator names
-        # (`neq` for not). Names an ACL `excludes` hides are dropped. A model
-        # whose ACL has no `wheres` can't be filtered on.
+        # (`neq` for not). A condition that hides a name from the model takes
+        # it out, and a model with no Policy can't be filtered on.
         def permits(controller, model)
-          hidden = Input.hidden(controller, model)
-          permit = controller.send(:normalize_where_permit, controller.send(:wheres_for, model))
-          permit.reject { |name, _| hidden.include?(name) }
+          controller.record_policy(model).filterable.to_h do |name, permitted|
+            [name.to_s, permitted == :all ? :all : Array(permitted).map(&:to_s)]
+          end
         end
 
         # How a permitted key reads on +model+, the way StandardAPI's check
@@ -53,13 +55,13 @@ module StandardMCP
           entry
         end
 
-        # The operator names of a kind of value, narrowed to what the ACL's
-        # list +permitted+ allows (:all keeps them all). The ACL names operators
-        # canonically, so `not` is allowed by `neq`.
-        def allowed_operators(controller, operators, permitted)
+        # The operator names of a kind of value, narrowed to what the Policy's
+        # list +permitted+ allows (:all keeps them all). The Policy names
+        # operators canonically, so `not` is allowed by `neq`.
+        def allowed_operators(_controller, operators, permitted)
           return operators if permitted == :all || permitted.nil?
 
-          operators.select { |operator| permitted.include?(controller.send(:canonical_operator, operator)) }
+          operators.select { |operator| permitted.include?(StandardAPI::Wheres.canonical_operator(operator)) }
         end
       end
     end

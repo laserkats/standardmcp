@@ -1,7 +1,7 @@
 require 'standard_mcp/test_helper'
 
-# Permits a filter key that is neither a column nor an association, which
-# StandardAPI's ACL check lets through to activerecord-filter.
+# Makes a filter key filterable that is neither a column nor an association,
+# which StandardAPI's Policy check lets through to activerecord-filter.
 class DispatcherPhantomWhereController < ApplicationController
   allow_mcp
 
@@ -9,8 +9,8 @@ class DispatcherPhantomWhereController < ApplicationController
     Property
   end
 
-  def property_wheres
-    super + [:foo]
+  TestPolicies.use(self, Property) do
+    filterable :foo
   end
 end
 
@@ -27,7 +27,7 @@ class DispatcherFlagController < ApplicationController
   end
 end
 
-# Records the where its ACL's schemas hook saw.
+# Records the where its Policy saw when it gave the definitions.
 class DispatcherSchemaController < ApplicationController
   allow_mcp only: [:index, :update]
 
@@ -37,9 +37,11 @@ class DispatcherSchemaController < ApplicationController
     Property
   end
 
-  def property_schemas(schemas)
-    self.class.seen = params[:where]&.to_unsafe_h
-    schemas
+  TestPolicies.use(self, Property) do
+    def definitions(defaults, record)
+      DispatcherSchemaController.seen = params[:where]&.to_unsafe_h
+      super
+    end
   end
 end
 
@@ -127,7 +129,7 @@ class DispatcherTest < ActiveSupport::TestCase
     assert_equal [property.id], result.json['properties'].map { |p| p['id'] }
   end
 
-  test "ACL excludes are still applied" do
+  test "what the included model's Policy leaves out is not rendered" do
     photo = create(:photo)
 
     result = dispatch(PropertiesController, :show, { 'id' => photo.property_id, 'include' => ['photos'] })
@@ -322,7 +324,7 @@ class DispatcherTest < ActiveSupport::TestCase
     assert_equal 'Renamed', property.reload.name
   end
 
-  test "attributes outside the ACL are dropped" do
+  test "attributes the Policy doesn't make writable are dropped" do
     property = create(:property)
     original = property.created_at
 
@@ -560,16 +562,25 @@ class DispatcherTest < ActiveSupport::TestCase
   end
 
   # A filter the model-level check (Schema::Where) would have caught reaches
-  # activerecord-filter or Postgres when it is dispatched directly.
+  # activerecord-filter when it is dispatched directly, and StandardAPI answers
+  # its error with a 400 of its own.
   test "an unknown filter column is a 400 Result" do
     result = dispatch(DispatcherPhantomWhereController, :index, { 'where' => { 'foo' => { 'eq' => 1 } }, 'limit' => 1 })
+
+    assert_equal 400, result.status
+    assert_match(/foo/, result.body)
+  end
+
+  test "an unknown filter raised past StandardAPI is a 400 Result" do
+    StandardMCP::Dispatcher.any_instance.stubs(:collect).raises(ActiveRecord::InvalidFilter, 'Unkown filter "foo" for Property.')
+    result = dispatch(PropertiesController, :index, { 'limit' => 1 })
 
     assert_equal 400, result.status
     assert_equal({ 'error' => "where names a column or association that doesn't exist" }, result.json)
   end
 
-  # StandardAPI checks every where against the ACL's wheres before filtering.
-  test "a filter the ACL wheres don't permit is a 400 Result" do
+  # StandardAPI checks every where against what the Policy makes filterable.
+  test "a filter the Policy doesn't make filterable is a 400 Result" do
     result = dispatch(PropertiesController, :index, { 'where' => { 'foo' => { 'eq' => 1 } }, 'limit' => 1 })
 
     assert_equal 400, result.status

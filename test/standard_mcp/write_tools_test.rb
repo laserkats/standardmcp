@@ -11,8 +11,8 @@ module Billing
   end
 end
 
-# A record's ACL that depends on the record: size can be set on a new
-# property, or on an existing one that isn't an office.
+# A Policy whose writable condition reads the record: size can be set on a
+# new property, or on an existing one that isn't an office.
 class WritesLockedPropertiesController < ApplicationController
   allow_mcp only: [:create, :update]
 
@@ -20,8 +20,8 @@ class WritesLockedPropertiesController < ApplicationController
     Property
   end
 
-  def property_attributes(record = nil)
-    record&.persisted? && record.kind == 'office' ? super() - [:size] : super()
+  TestPolicies.use(self, Property) do
+    attribute :size, writable: { unless: -> { record&.persisted? && record.kind == 'office' } }
   end
 end
 
@@ -250,7 +250,7 @@ class WriteToolsTest < ActiveSupport::TestCase
     assert_match(/Invalid arguments.*kind/, tool_error('create_property', { property: { name: 'Tower', kind: 'castle' } }))
   end
 
-  test "an attribute the ACL doesn't permit is rejected before it runs" do
+  test "an attribute the Policy doesn't make writable is rejected before it runs" do
     StandardMCP::Dispatcher.any_instance.expects(:call).never
 
     assert_match(/`\/created_at` is a disallowed additional property/,
@@ -548,7 +548,7 @@ class WriteToolsTest < ActiveSupport::TestCase
 
   # --- ignored attributes
 
-  test "a per-record ACL that drops a key is reported on update" do
+  test "a writable condition that drops a key for the record is reported on update" do
     office = create(:property, kind: 'office', size: 10, name: 'HQ')
     retail = create(:property, kind: 'retail', size: 10, name: 'Shop')
 
@@ -569,7 +569,7 @@ class WriteToolsTest < ActiveSupport::TestCase
     assert_equal 5, content[:record][:size]
   end
 
-  test "nested keys the ACL drops are reported with their path" do
+  test "nested keys the Policy drops are reported with their path" do
     content = structured('create_property',
       { property: { name: 'Tower', photos: [{ caption: 'A', internal_path: '/x' }, { format: 'png', secret: 1 }] } })
 

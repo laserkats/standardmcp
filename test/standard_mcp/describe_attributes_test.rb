@@ -1,8 +1,8 @@
 require 'standard_mcp/test_helper'
 
-# Properties with a filterable account_name, which the test app's PropertyACL
-# `schemas` hook defines when the where names account_id. Only listed for
-# callers sending X-MCP-Scoped.
+# Properties with a filterable, writable account_name, which the test app's
+# ScopedPropertyPolicy declares when the where names account_id. Only listed
+# for callers sending X-MCP-Scoped.
 class ScopedPropertiesController < ApplicationController
   allow_mcp only: [:index, :show, :create, :update], if: :scoped?
 
@@ -10,12 +10,9 @@ class ScopedPropertiesController < ApplicationController
     Property
   end
 
-  def property_wheres
-    super + [:account_name]
-  end
-
-  def property_attributes(record = nil)
-    super() + [:account_name]
+  TestPolicies.use(self, Property, ScopedPropertyPolicy) do
+    filterable :account_name
+    writable :account_name
   end
 
   private
@@ -155,7 +152,7 @@ class DescribeAttributesTest < ActiveSupport::TestCase
     assert_equal ['integer', 'null'], record[:properties][:size][:type]
     assert_equal true, record[:properties][:available][:default]
     assert_equal ['name'], record[:required]
-    # Only what the ACL's attributes permit.
+    # Only what the Policy makes writable.
     refute record[:properties].key?(:id)
     refute record[:properties].key?(:created_at)
 
@@ -164,14 +161,14 @@ class DescribeAttributesTest < ActiveSupport::TestCase
     assert_equal 150, contact[:age][:exclusiveMaximum]
   end
 
-  test "read lists the photo column the ACL excludes, write does not" do
-    # An open review item on StandardAPI PR 109: read_schema doesn't apply the
-    # ACL's excludes, so the excluded column is described.
+  test "neither read nor write describes the photo column PhotoPolicy leaves out" do
+    # PR 1's blocker: StandardAPI PR 109's read_schema described a column the
+    # ACL's excludes hid. A Policy describes only what it declares.
     found = attributes({ 'X-MCP-Writes' => 'true' }, 'properties')
     photo = StandardMCP::Registry.controller_for(PropertiesController, request_for).send(:read_schema_for, Photo, {})
 
-    assert_includes photo['properties'].keys, 'internal_path'
-    refute_includes JSON.generate(found[:write]), 'internal_path'
+    refute_includes photo['properties'].keys, 'internal_path'
+    refute_includes JSON.generate(found), 'internal_path'
   end
 
   test "no include is forwarded to either action" do
@@ -184,7 +181,7 @@ class DescribeAttributesTest < ActiveSupport::TestCase
 
   # --- the where
 
-  test "the ACL schemas hook sees params[:where]" do
+  test "the Policy's attributes_for sees params[:where]" do
     where = { account_id: { eq: 1 } }
 
     with = attributes(SCOPED, 'scoped_properties', where)
@@ -195,7 +192,7 @@ class DescribeAttributesTest < ActiveSupport::TestCase
     assert_equal 'Name of the account the list is for.', with.dig(:write, :properties, :property, :properties, :account_name, :description)
     [without, other].each do |found|
       refute found[:read][:properties].key?(:account_name)
-      # The ACL permits it but no definition describes it, so write has it as any value.
+      # The Policy makes it writable but declares it for no other where, so write has it as any value.
       assert_equal({}, found[:write][:properties][:property][:properties][:account_name])
     end
   end
@@ -208,7 +205,7 @@ class DescribeAttributesTest < ActiveSupport::TestCase
     assert_equal rendered(ScopedPropertiesController, :write_schema, SCOPED, { 'where' => where }), found['write']
   end
 
-  test "an array where reaches the hook too" do
+  test "an array where reaches the Policy too" do
     where = [{ account_id: { eq: 1 } }, 'OR', { account_id: { eq: 2 } }]
     found = attributes(SCOPED, 'scoped_properties', where)
 

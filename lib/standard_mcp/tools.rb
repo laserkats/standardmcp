@@ -6,7 +6,7 @@ module StandardMCP
   # and the `describe_query` and `describe_attributes` tools when the caller has
   # any resource (see Resources).
   #
-  # Tools are built per request because the ACL-derived schemas and `if:`
+  # Tools are built per request because the Policy-derived schemas and `if:`
   # conditions depend on the caller. Each tool closes over that request and
   # runs through Dispatcher with it, so the request that decided what to
   # advertise is the one the call is authorized and executed against. The
@@ -212,7 +212,7 @@ module StandardMCP
       end
 
       # The submitted attributes StandardAPI will drop (IgnoredAttributes). An
-      # update asks the ACL about the record as StandardAPI will find it, with
+      # update asks the Policy about the record as StandardAPI will find it, with
       # the controller's own `resources`, so `mask_for` applies and a record
       # the caller can't see is no different from a missing one (nothing is
       # reported; the update answers not found). If the lookup fails otherwise
@@ -238,7 +238,7 @@ module StandardMCP
 
       # Problems with the call's `where`, `order`, `include` and, for a
       # calculate, `select` and `group_by` that the input schema didn't catch: a
-      # shallow schema leaves them loose, and neither depth knows the ACL's
+      # shallow schema leaves them loose, and neither depth knows the Policy's
       # operator lists or the definitions for the where.
       def filter_errors(request, klass, action, args)
         controller = Registry.controller_for(klass, request)

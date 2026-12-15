@@ -1,17 +1,15 @@
 require 'standard_mcp/test_helper'
 
-# Hides a column of the model and an association, as an ACL excludes would.
+# Hides a column of the model and an association from the model, as a
+# Policy condition does.
 class SchemaWhereHidingController < ApplicationController
   def self.model
     Property
   end
 
-  def property_includes
-    [:account, :photos]
-  end
-
-  def property_excludes(_record)
-    { rent: true, photos: true }
+  TestPolicies.use(self, Property) do
+    attribute :rent, if: -> { record&.persisted? }
+    association :photos, if: -> { record&.persisted? }
   end
 end
 
@@ -23,13 +21,14 @@ class SchemaWhereTest < ActiveSupport::TestCase
     StandardMCP::Registry.stubs(:controllers).returns([AccountsController, ContactsController, PropertiesController])
   end
 
-  # A controller for +model+ that has a path, as a named one does, and whatever
-  # ACL methods the block defines (they win over the test app's ACLs).
-  def anonymous(model, &block)
+  # A controller for +model+ that has a path, as a named one does, and, with
+  # a block, a Policy of its own for +policy_model+ (+model+ unless given),
+  # declared from nothing (or on +parent+) by the block.
+  def anonymous(model, policy_model = model, parent: StandardAPI::Policy, &block)
     Class.new(ApplicationController) do
       define_singleton_method(:model) { model }
       define_singleton_method(:controller_path) { model.model_name.plural }
-      class_eval(&block)
+      TestPolicies.use(self, policy_model, parent, &block) if block
     end
   end
 
@@ -119,34 +118,40 @@ class SchemaWhereTest < ActiveSupport::TestCase
     assert deep.dig('properties', 'where', 'anyOf')
   end
 
-  test "deep mode offers only the keys the ACL wheres permit" do
+  test "deep mode offers only the keys the Policy makes filterable" do
     StandardMCP.config.input_schema_depth = 'deep'
     klass = anonymous(Property) do
-      def property_includes = [:account, :photos]
-      def property_wheres = [:id, :name, :account]
+      attributes :id, :name, filterable: true
+      attribute :size
+      association :account, filterable: true
+      association :photos
     end
     where = schema(klass).dig('$defs', 'where', 'properties')
 
     assert_equal %w[id name account], where.keys
-    # The account's own ACL decides what is offered below it.
+    # The account's own Policy decides what is offered below it.
     assert_equal %w[id name status notes created_at updated_at], where['account']['properties'].keys
   end
 
   test "deep mode offers an association only when it is permitted and included" do
     StandardMCP.config.input_schema_depth = 'deep'
     permitted_not_included = anonymous(Property) do
-      def property_includes = [:photos]
-      def property_wheres = [:id, :account, :photos]
+      attribute :id, filterable: true
+      association :photos, filterable: true
+      filterable :account
     end
     where = schema(permitted_not_included).dig('$defs', 'where', 'properties')
 
     assert_equal %w[id photos], where.keys
   end
 
-  test "deep mode narrows the operators to the ones the ACL lists" do
+  test "deep mode narrows the operators to the ones the Policy lists" do
     StandardMCP.config.input_schema_depth = 'deep'
     klass = anonymous(Property) do
-      def property_wheres = [{ size: [:gt, :lt] }, { name: [:eq, :in] }, { kind: [:eq] }, :available]
+      attribute :size, filterable: [:gt, :lt]
+      attribute :name, filterable: [:eq, :in]
+      attribute :kind, filterable: [:eq]
+      attribute :available, filterable: true
     end
     defs = schema(klass)['$defs']
     where = defs['where']['properties']
@@ -161,7 +166,8 @@ class SchemaWhereTest < ActiveSupport::TestCase
     StandardMCP.config.input_schema_depth = 'deep'
     Property.filter_on(:search) { |value| Property.all }
     klass = anonymous(Property) do
-      def property_wheres = [:id, :search]
+      attribute :id, filterable: true
+      filterable :search
     end
 
     assert_equal({}, schema(klass).dig('$defs', 'where', 'properties', 'search'))
@@ -213,9 +219,11 @@ class SchemaWhereTest < ActiveSupport::TestCase
     assert_equal ["Unknown filter key 'foo' for properties."], errors(PropertiesController, { 'foo' => { 'eq' => 1 } })
   end
 
-  test "a column the ACL wheres don't permit is unknown" do
+  test "a column the Policy doesn't make filterable is unknown" do
     klass = anonymous(Property) do
-      def property_wheres = [:id, :name]
+      attributes :id, :name, filterable: true
+      attribute :size
+      association :account
     end
 
     assert_equal [], errors(klass, { 'name' => { 'eq' => 'HQ' } })
@@ -223,9 +231,9 @@ class SchemaWhereTest < ActiveSupport::TestCase
     assert_match(/\AUnknown filter key 'account' for /, errors(klass, { 'account' => { 'name' => { 'eq' => 'a' } } }).first)
   end
 
-  test "a model without ACL wheres can't be filtered on" do
+  test "a model whose Policy makes nothing filterable can't be filtered on" do
     klass = anonymous(Property) do
-      def property_wheres = []
+      attributes :id, :name
     end
 
     assert_match(/\AUnknown filter key 'id'/, errors(klass, { 'id' => { 'eq' => 1 } }).first)
@@ -236,10 +244,11 @@ class SchemaWhereTest < ActiveSupport::TestCase
     assert_match(/Unknown filter key 'photos'/, errors(SchemaWhereHidingController, { 'photos' => { 'format' => { 'eq' => 'jpg' } } }).first)
   end
 
-  test "an association is filterable when the ACL wheres permit it, included or not" do
+  test "an association is filterable when the Policy makes it so, included or not" do
     klass = anonymous(Property) do
-      def property_includes = [:account]
-      def property_wheres = [:id, :photos]
+      attribute :id, filterable: true
+      association :account
+      filterable :photos
     end
 
     assert_equal [], errors(klass, { 'photos' => { 'id' => { 'eq' => 1 } } })
@@ -259,8 +268,8 @@ class SchemaWhereTest < ActiveSupport::TestCase
   end
 
   test "hidden columns of associated models are not accepted" do
-    klass = anonymous(Account) do
-      def property_excludes(_record) = { size: true }
+    klass = anonymous(Account, Property, parent: PropertyPolicy) do
+      attribute :size, if: -> { record&.persisted? }
     end
 
     assert_equal [], errors(klass, { 'properties' => { 'name' => { 'eq' => 'HQ' } } })
@@ -269,14 +278,15 @@ class SchemaWhereTest < ActiveSupport::TestCase
   end
 
   test "an association's keys are judged by the associated model's own wheres" do
-    # PhotoACL leaves internal_path out of its wheres.
+    # PhotoPolicy leaves internal_path out.
     assert_match(/Unknown filter key 'internal_path' for /,
       errors(PropertiesController, { 'photos' => { 'internal_path' => { 'eq' => 'x' } } }).first)
   end
 
-  test "a key the ACL permits but the model doesn't know is permitted by name" do
+  test "a key the Policy makes filterable but the model doesn't know is permitted by name" do
     klass = anonymous(Property) do
-      def property_wheres = [:id, :anything]
+      attribute :id, filterable: true
+      filterable :anything
     end
 
     assert_equal [], errors(klass, { 'anything' => { 'eq' => 1 } })
@@ -290,7 +300,8 @@ class SchemaWhereTest < ActiveSupport::TestCase
   test "a filter_on key is permitted by name and its value isn't checked" do
     Property.filter_on(:search) { |value| Property.all }
     klass = anonymous(Property) do
-      def property_wheres = [:id, :search]
+      attribute :id, filterable: true
+      filterable :search
     end
 
     assert_equal [], errors(klass, { 'search' => 'anything', 'id' => { 'eq' => 1 } })
@@ -299,23 +310,25 @@ class SchemaWhereTest < ActiveSupport::TestCase
     Property.filters.delete('search')
   end
 
-  test "an operator the ACL doesn't list for a column is not allowed" do
+  test "an operator the Policy doesn't list for a column is not allowed" do
     klass = anonymous(Property) do
-      def property_wheres = [{ name: [:eq, :in] }, { size: [:gt, :not] }, :kind]
+      attribute :name, filterable: [:eq, :in]
+      attribute :size, filterable: [:gt, :not]
+      attribute :kind, filterable: true
     end
 
     assert_equal [], errors(klass, { 'name' => { 'eq' => 'a', 'in' => ['b'] } })
     assert_equal ["Operator 'ilike' isn't allowed on properties.name (allowed: eq, in)."],
       errors(klass, { 'name' => { 'ilike' => 'a%' } })
-    # not is an alias of the neq the ACL lists
+    # not is an alias of the neq the Policy lists
     assert_equal [], errors(klass, { 'size' => { 'gt' => 1, 'not' => 2 } })
     assert_equal ["Operator 'lt' isn't allowed on properties.size (allowed: not, gt)."], errors(klass, { 'size' => { 'lt' => 1 } })
     assert_equal [], errors(klass, { 'kind' => { 'in' => ['office'] } })
   end
 
-  test "an operator that is no operator of the type is unsupported, whatever the ACL lists" do
+  test "an operator that is no operator of the type is unsupported, whatever the Policy lists" do
     klass = anonymous(Property) do
-      def property_wheres = [{ name: [:eq, :in] }]
+      attribute :name, filterable: [:eq, :in]
     end
 
     assert_equal ["Unsupported operator 'contains' for name (string); use eq, in"],
@@ -324,11 +337,9 @@ class SchemaWhereTest < ActiveSupport::TestCase
 
   test "a key from the definitions of the where is checked as its type" do
     klass = anonymous(Property) do
-      def property_wheres = [:id, :custom_score, :custom_label]
-
-      def schemas_for(model)
-        [{ name: 'custom_score', type: 'integer' }, { name: 'custom_label', type: 'string', enum: %w[a b] }]
-      end
+      attribute :id, filterable: true
+      attribute :custom_score, :integer, filterable: true
+      attribute :custom_label, :string, enum: %w[a b], filterable: true
     end
 
     assert_equal [], errors(klass, { 'custom_score' => { 'gte' => 1 } })
@@ -337,22 +348,21 @@ class SchemaWhereTest < ActiveSupport::TestCase
     assert_match(/Invalid value for custom_label: "c"/, errors(klass, { 'custom_label' => { 'eq' => 'c' } }).first)
   end
 
-  test "a definition the ACL wheres don't permit is unknown" do
+  test "a definition the Policy doesn't make filterable is unknown" do
     klass = anonymous(Property) do
-      def property_wheres = [:id]
-
-      def schemas_for(model)
-        [{ name: 'custom_score', type: 'integer' }]
-      end
+      attribute :id, filterable: true
+      attribute :custom_score, :integer
     end
 
     assert_match(/\AUnknown filter key 'custom_score'/, errors(klass, { 'custom_score' => { 'gte' => 1 } }).first)
   end
 
-  test "schemas_for runs once per check, on a controller whose params hold the where" do
+  test "the Policy's definitions are asked once per check, on a controller whose params hold the where" do
     where = { 'size' => { 'gte' => 1 }, 'name' => { 'eq' => 'a' }, 'account' => { 'name' => { 'eq' => 'b' } } }
-    controller = controller(PropertiesController)
-    PropertiesController.any_instance.expects(:schemas_for).once.with(Property).returns([{ name: 'size', type: 'integer' }, { name: 'name', type: 'string' }])
+    klass = anonymous(Property, parent: PropertyPolicy) {}
+    controller = controller(klass)
+    klass.standard_api_policies['property'].any_instance.expects(:definitions).once
+      .returns([{ name: 'size', type: 'integer' }, { name: 'name', type: 'string' }])
 
     assert_equal [], StandardMCP::Schema::Where.errors(controller, where)
   end
@@ -361,9 +371,10 @@ class SchemaWhereTest < ActiveSupport::TestCase
     where = { 'size' => { 'gte' => 1 } }
     seen = nil
     klass = anonymous(Property) do
-      define_method(:schemas_for) do |_model|
+      attribute :size, filterable: true
+      define_method(:definitions) do |defaults, record|
         seen = params[:where].to_unsafe_h
-        [{ name: 'size', type: 'integer' }]
+        super(defaults, record)
       end
     end
 
@@ -371,9 +382,9 @@ class SchemaWhereTest < ActiveSupport::TestCase
     assert_equal where, seen
   end
 
-  test "schemas_for is not asked for a where that has no shape" do
+  test "the Policy's definitions are not asked for a where that has no shape" do
     controller = controller(PropertiesController)
-    PropertiesController.any_instance.expects(:schemas_for).never
+    PropertyPolicy.any_instance.expects(:definitions).never
 
     assert_match(/must alternate/, StandardMCP::Schema::Where.errors(controller, [{}, {}]).first)
     assert_match(/must be an object of keys, got 5/, StandardMCP::Schema::Where.errors(controller, 5).first)
@@ -382,10 +393,12 @@ class SchemaWhereTest < ActiveSupport::TestCase
 
   test "a definition with a type for each group takes the operators of any of them" do
     klass = anonymous(Property) do
-      def property_wheres = [:id, :x]
+      attribute :id, filterable: true
+      attribute :x, :string, filterable: true
 
-      def schemas_for(model)
-        [{ name: 'x', types: { 'A' => 'integer', 'B' => 'string' } }]
+      # An app labels the groups itself; a Policy attribute takes no types.
+      def definitions(defaults, record)
+        super.map { |d| d[:name] == 'x' ? d.except(:type).merge(types: { 'A' => 'integer', 'B' => 'string' }) : d }
       end
     end
 
@@ -500,7 +513,19 @@ class SchemaWhereTest < ActiveSupport::TestCase
       'to see the keys you can order by.'], order_errors(PropertiesController, { 'rent' => 'asc' })
   end
 
-  test "order keys are the ACL orders, in any of the shapes StandardAPI takes" do
+  test "a calculate takes only the columns the Policy makes filterable" do
+    klass = anonymous(Account) do
+      attributes :id, :name, filterable: true
+      attribute :status
+    end
+
+    assert_equal [], StandardMCP::Schema::Where.calculate_errors(controller(klass), [{ 'maximum' => 'name' }], 'name')
+    errors = StandardMCP::Schema::Where.calculate_errors(controller(klass), [{ 'maximum' => 'status' }], 'status')
+    assert_match(/\AUnknown attribute "status" in select for accounts\./, errors.first)
+    assert_match(/\AUnknown attribute "status" in group_by for accounts\./, errors.last)
+  end
+
+  test "order keys are what the Policy makes orderable, in any of the shapes StandardAPI takes" do
     assert_equal [], order_errors(PropertiesController, nil)
     assert_equal [], order_errors(PropertiesController, { 'size' => 'desc', 'name' => { 'asc' => 'nulls_first' } })
     assert_equal [], order_errors(PropertiesController, 'size')
@@ -514,7 +539,7 @@ class SchemaWhereTest < ActiveSupport::TestCase
       'to see the associations you can include.'], include_errors(PropertiesController, { 'nope' => {} })
   end
 
-  test "include keys are the ACL includes; nested ones are left to StandardAPI" do
+  test "include keys are what the Policy declares; nested ones are left to StandardAPI" do
     assert_equal [], include_errors(PropertiesController, nil)
     assert_equal [], include_errors(PropertiesController, { 'photos' => true, 'account' => { 'anything' => {} } })
     assert_equal [], include_errors(PropertiesController, 'photos')

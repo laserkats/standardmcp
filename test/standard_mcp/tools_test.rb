@@ -334,19 +334,17 @@ class ToolsTest < ActiveSupport::TestCase
     assert_equal 'Acme', included[:records].first[:account][:name]
   end
 
-  test "total counts the same where, and distinct counts unique records" do
+  test "total counts the same where, and a filter through a has-many lists each record once" do
     account = create(:account)
     create_list(:property, 2, account: account)
     create(:account)
 
     where = { properties: { id: { gt: 0 } } }
-    filtered = structured('list_accounts', { where: where })
-    assert_equal 2, filtered[:records].size
-    assert_equal 2, filtered[:total]
-
-    distinct = structured('list_accounts', { where: where, distinct: true })
-    assert_equal 1, distinct[:records].size
-    assert_equal 1, distinct[:total]
+    [{ where: where }, { where: where, distinct: true }].each do |arguments|
+      page = structured('list_accounts', arguments)
+      assert_equal [account.id], page[:records].map { |record| record[:id] }, arguments.inspect
+      assert_equal 1, page[:total], arguments.inspect
+    end
   end
 
   test "total is omitted when calculate is not allowed" do
@@ -477,13 +475,14 @@ class ToolsTest < ActiveSupport::TestCase
     assert_match(/Invalid arguments/, result[:content].first[:text])
   end
 
-  test "group_by with an unknown column is a tool error that points at describe_attributes" do
-    assert_equal 'Unknown attribute "nope" in group_by for accounts. Call describe_attributes {"resource": "accounts"} ' \
-      'to see the attributes.', tool_error('calculate_accounts', { select: [{ count: '*' }], group_by: 'nope' })
+  test "group_by with an unknown column is a tool error that points at describe_query" do
+    assert_equal 'Unknown attribute "nope" in group_by for accounts. Call describe_query {"resource": "accounts"} ' \
+      'to see the attributes you can filter on, which are the ones you can aggregate.',
+      tool_error('calculate_accounts', { select: [{ count: '*' }], group_by: 'nope' })
   end
 
   test "calculate of an unknown column is a tool error" do
-    assert_match(/\AUnknown attribute "nope" in select for accounts\. Call describe_attributes/,
+    assert_match(/\AUnknown attribute "nope" in select for accounts\. Call describe_query/,
       tool_error('calculate_accounts', { select: [{ sum: 'nope' }] }))
   end
 

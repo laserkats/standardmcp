@@ -15,10 +15,10 @@ module StandardMCP
     # of an exception from activerecord-filter or Postgres.
     #
     # Nothing is stateful: no describe call is needed first. A key is resolved
-    # against the ACL's `wheres` of the model and, at the top level, the
-    # definitions for the where the agent passed (Definitions); records reached
-    # through an association are judged by their own ACL, with the definitions
-    # for no where.
+    # against what the model's Policy makes filterable and, at the top level,
+    # the definitions for the where the agent passed (Definitions), both asked
+    # on a controller bound to that where; records reached through an
+    # association are judged by their own Policy.
     module Where
       # The filter doesn't hold up. +errors+ are messages for the agent.
       class Invalid < StandardMCP::Error
@@ -58,7 +58,7 @@ module StandardMCP
           return shape if shape.any?
 
           definitions ||= Definitions.for(controller, controller.class.model, where)
-          check = Check.new(controller, definitions)
+          check = Check.new(definitions.controller || controller, definitions)
           check.run(where)
           check.errors
         end
@@ -106,18 +106,18 @@ module StandardMCP
 
         # Problems with a calculate's `select` and `group_by`, which are
         # aggregated in SQL and so name real columns only (never a dotted name,
-        # which StandardAPI would turn into a model).
+        # which StandardAPI would turn into a model), and only those the
+        # Policy makes filterable, as StandardAPI holds them to.
         def calculate_errors(controller, select, group_by)
           return [] if select.nil? && group_by.nil?
 
           model = controller.class.model
           resource = Resources.resource_name(controller.class)
-          hidden = Input.hidden(controller, model)
-          columns = model.columns.reject { |column| hidden.include?(column.name) }
+          columns = Input.calculable_columns(controller, model)
           names = Input.aggregate_names(columns)
           unknown = ->(name, where) do
             ["Unknown attribute #{show(name)} in #{where} for #{resource}.",
-              hint(controller, 'to see the attributes', tool: 'describe_attributes')].compact.join(' ')
+              hint(controller, 'to see the attributes you can filter on, which are the ones you can aggregate')].compact.join(' ')
           end
           errors = []
 
@@ -258,7 +258,7 @@ module StandardMCP
         end
 
         # What is below an association is judged by the associated model's own
-        # ACL. A polymorphic association has no model until `as` names one,
+        # Policy. A polymorphic association has no model until `as` names one,
         # which StandardAPI checks.
         def below(model, reflection, argument, path)
           return if reflection.polymorphic?

@@ -1,19 +1,16 @@
 require 'standard_mcp/test_helper'
 
 # Named classes: StandardAPI infers the model from the controller name, so the
-# model is set explicitly. They vary their ACL by request to show that schemas
+# model is set explicitly. Their Policies vary by request to show that schemas
 # follow the caller.
 class SchemaInputVaryingController < ApplicationController
   def self.model
     Property
   end
 
-  def property_orders
-    request.headers['X-Admin'] == 'true' ? super + [:rent] : super
-  end
-
-  def property_includes
-    request.headers['X-Admin'] == 'true' ? super : [:account]
+  TestPolicies.use(self, Property) do
+    attribute :rent, orderable: true, if: -> { request.headers['X-Admin'] == 'true' }
+    association :photos, filterable: true, writable: true, if: -> { request.headers['X-Admin'] == 'true' }
   end
 
   def resource_limit
@@ -26,11 +23,12 @@ class SchemaInputPhotosController < ApplicationController
     Photo
   end
 
-  def photo_orders
-    [:id, :caption, :internal_path]
+  # internal_path is hidden from the model, so ordering by it would leak it.
+  TestPolicies.use(self, Photo) do
+    attribute :caption, orderable: true
+    attribute :internal_path, orderable: true, if: -> { record&.persisted? }
   end
 
-  # photo_excludes hides internal_path, so ordering by it would leak it.
   def default_limit
     10
   end
@@ -45,31 +43,29 @@ class SchemaInputNoIncludesController < ApplicationController
     Account
   end
 
-  def account_includes
-    []
+  TestPolicies.use(self, Account) do
+    remove :properties
   end
 end
 
-# Write schemas: attributes the ACL lists without a column, Hash entries,
-# per-request attributes, excludes and nested associations.
+# Write schemas: what the Policy makes writable that a create can't set,
+# permits, per-request writables, what's written without rendering and nested
+# associations.
 class SchemaInputWritesController < ApplicationController
   def self.model
     Property
   end
 
-  def property_attributes(record = nil)
-    list = [:name, :id, :created_at, :updated_at, :listed_at, :rent, { tags: [] }, { metadata: {} }]
-    list << :size if request.headers['X-Admin'] == 'true'
-    list
-  end
-
-  def property_excludes(record = nil)
-    request.headers['X-Nested'] == 'true' ? {} : { rent: true, photos: true }
-  end
-
-  # account_id isn't permitted above, yet StandardAPI takes it for a nested account.
-  def nested_property_attributes
-    request.headers['X-Nested'] == 'true' ? [:photos, :account] : [:photos]
+  TestPolicies.use(self, Property, StandardAPI::Policy) do
+    attributes :id, :account_id, :name, :size, :listed_at, :rent, :tags, :metadata, :created_at, :updated_at
+    attributes :name, :id, :created_at, :updated_at, :listed_at, :metadata, writable: true
+    attribute :tags, writable: { permit: [] }
+    attribute :size, writable: { if: -> { request.headers['X-Admin'] == 'true' } }
+    # Written whether or not it renders.
+    attribute :rent, writable: true, if: -> { request.headers['X-Nested'] == 'true' }
+    association :photos, writable: true, if: -> { request.headers['X-Nested'] == 'true' }
+    # account_id isn't writable above, yet StandardAPI takes it for a nested account.
+    association :account, writable: { if: -> { request.headers['X-Nested'] == 'true' } }
   end
 end
 
@@ -87,13 +83,14 @@ class SchemaInputQuirk < ActiveRecord::Base
   validates :account_id, presence: true, on: :update
 end
 
+class SchemaInputQuirkPolicy < StandardAPI::Policy
+  attributes :id, :email, :role, :age, :account_id, :floors
+  writable :email, :role, :age, :account_id, :nickname, :floors
+end
+
 class SchemaInputQuirkController < ApplicationController
   def self.model
     SchemaInputQuirk
-  end
-
-  def schema_input_quirk_attributes(record = nil)
-    [:email, :role, :age, :account_id, :nickname, :floors]
   end
 end
 
@@ -103,12 +100,12 @@ class SchemaInputCycleController < ApplicationController
     Account
   end
 
-  def nested_account_attributes
-    [:properties]
+  TestPolicies.use(self, Account) do
+    association :properties, writable: true
   end
 
-  def nested_property_attributes
-    [:account]
+  TestPolicies.use(self, Property) do
+    association :account, writable: true
   end
 end
 
@@ -244,7 +241,7 @@ class SchemaInputTest < ActiveSupport::TestCase
     s['properties'].fetch(klass.model.model_name.singular)
   end
 
-  test "attributes are the ACL's permit list, typed like the json schema and described by their comments" do
+  test "attributes are what the Policy makes writable, typed like the json schema and described by their comments" do
     attributes = record(:create)['properties']
 
     assert_equal %w[account_id name kind size description available built_on rent photos photo_ids], attributes.keys
@@ -307,7 +304,7 @@ class SchemaInputTest < ActiveSupport::TestCase
     assert_equal 'string', update['properties']['name']['type']
   end
 
-  test "ids, timestamps and database-filled columns are not writable even when the ACL lists them" do
+  test "ids, timestamps and database-filled columns are not writable even when the Policy makes them so" do
     attributes = record(:create, SchemaInputWritesController)['properties']
 
     refute attributes.key?('id')
@@ -323,31 +320,35 @@ class SchemaInputTest < ActiveSupport::TestCase
     refute record(:update)['properties'].key?('size')
   end
 
-  test "ACL excludes remove columns and nested associations" do
+  test "what the Policy makes writable is written whether or not it renders" do
     attributes = record(:create, SchemaInputWritesController)['properties']
 
-    refute attributes.key?('rent')
-    refute attributes.key?('photos')
-    refute attributes.key?('photo_ids')
+    assert attributes.key?('rent')
+    assert attributes.key?('photos')
+    assert attributes.key?('photo_ids')
   end
 
-  test "Hash entries in the permit list count by name" do
+  test "a writable association whose writable condition fails is not written" do
+    refute record(:create, SchemaInputWritesController)['properties'].key?('account')
+    assert record(:create, SchemaInputWritesController, 'X-Nested' => 'true')['properties'].key?('account')
+  end
+
+  test "a strong parameters permit is untyped, and json holds any JSON value" do
     attributes = record(:create, SchemaInputWritesController)['properties']
 
-    assert_equal ['array', 'null'], attributes['tags']['type']
-    assert_equal({ 'type' => 'string' }, attributes['tags']['items'])
-    # json holds any JSON value.
+    # StandardAPI applies the permit; it isn't the column's type.
+    assert_equal({}, attributes['tags'])
     assert_equal({ 'description' => 'Unstructured attributes from the source system.' }, attributes['metadata'])
   end
 
-  test "a permitted name that is not a column is accepted untyped, or typed by its attribute" do
+  test "a writable name that is not a column is accepted untyped, or typed by its attribute" do
     attributes = record(:create, SchemaInputQuirkController)['properties']
 
     assert_equal({}, attributes['nickname'])
     assert_equal({ 'type' => 'integer' }, attributes['floors'])
   end
 
-  test "the schema follows the caller's ACL" do
+  test "the schema follows the caller's Policy" do
     assert_includes record(:create, SchemaInputWritesController, 'X-Admin' => 'true')['properties'].keys, 'size'
     refute_includes record(:create, SchemaInputWritesController)['properties'].keys, 'size'
   end
@@ -540,7 +541,7 @@ class SchemaInputTest < ActiveSupport::TestCase
     assert_operator JSON.generate(deep).size, :>, JSON.generate(shallow).size * 2
   end
 
-  test "a nested belongs_to is an object or null, and its foreign key is taken even when the ACL doesn't list it" do
+  test "a nested belongs_to is an object or null, and its foreign key is taken though the Policy doesn't make it writable" do
     attributes = record(:create, SchemaInputWritesController, 'X-Nested' => 'true')['properties']
 
     assert_equal ['integer', 'null'], attributes['account_id']['type']
@@ -844,9 +845,9 @@ class SchemaInputTest < ActiveSupport::TestCase
     refute_includes props['properties']['properties'].keys, 'photos'
   end
 
-  # StandardAPI checks an include against the associated model's own ACL and
-  # no longer lets an ACL nest one, so the include tree is one level and a
-  # deeper where_depth has nothing more to follow.
+  # StandardAPI checks an include against the associated model's own Policy,
+  # so the include tree is one level and a deeper where_depth has nothing
+  # more to follow.
   test "where_depth is bounded by the permitted includes, which are one level" do
     one = schema(AccountsController, :index)
     StandardMCP.config.where_depth = 2
@@ -912,7 +913,7 @@ class SchemaInputTest < ActiveSupport::TestCase
 
   # --- where: associations
 
-  test "associations in model_includes are filterable" do
+  test "includable associations are filterable" do
     s = schema(PropertiesController, :index)
     props = where_properties(s)
 
@@ -977,7 +978,7 @@ class SchemaInputTest < ActiveSupport::TestCase
 
   # --- order
 
-  test "order is restricted to the ACL's orders" do
+  test "order is restricted to what the Policy makes orderable" do
     assert_equal %w[id name created_at], schema(AccountsController, :index)['properties']['order']['properties'].keys
     assert_equal %w[id name size created_at], schema(PropertiesController, :index)['properties']['order']['properties'].keys
   end
@@ -1008,7 +1009,7 @@ class SchemaInputTest < ActiveSupport::TestCase
     refute valid?(s, { 'order' => { 'name' => { 'asc' => 'nulls_never' } } })
   end
 
-  test "hidden columns are dropped from orders even when the ACL lists them" do
+  test "a column hidden from the model can't be ordered by, even when declared orderable" do
     s = schema(SchemaInputPhotosController, :index)
 
     assert_equal %w[id caption], s['properties']['order']['properties'].keys
@@ -1016,7 +1017,7 @@ class SchemaInputTest < ActiveSupport::TestCase
 
   # --- include
 
-  test "include is restricted to the ACL's includes" do
+  test "include is restricted to the associations the Policy declares" do
     assert_equal %w[properties], schema(AccountsController, :index)['properties']['include']['properties'].keys
     assert_equal %w[account photos], schema(PropertiesController, :show)['properties']['include']['properties'].keys
   end
@@ -1049,7 +1050,7 @@ class SchemaInputTest < ActiveSupport::TestCase
     refute valid?(s, { 'id' => 1, 'include' => ['photos'] })
   end
 
-  test "include is omitted when the ACL allows none" do
+  test "include is omitted when the Policy declares no association" do
     refute schema(SchemaInputNoIncludesController, :index)['properties'].key?('include')
     refute schema(SchemaInputNoIncludesController, :show)['properties'].key?('include')
   end
@@ -1259,7 +1260,7 @@ class SchemaInputTest < ActiveSupport::TestCase
 
   # --- caller dependence
 
-  test "schemas follow the ACL as resolved for the caller" do
+  test "schemas follow the Policy as resolved for the caller" do
     plain = schema(SchemaInputVaryingController, :index)
     admin = schema(SchemaInputVaryingController, :index, 'X-Admin' => 'true')
 

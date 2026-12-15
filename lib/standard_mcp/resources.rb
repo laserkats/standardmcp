@@ -16,7 +16,7 @@ module StandardMCP
   #   percent-decoded).
   # - `standardmcp://<resource>/{id}`, for every controller that allows `show`
   #   to the caller: a record as JSON, so a client can attach it as context. It
-  #   dispatches `show` through Dispatcher, so allow_mcp, the ACL, excludes and
+  #   dispatches `show` through Dispatcher, so allow_mcp, the model's Policy and
   #   `mask_for` apply as they do for `get_*`. No `include`: the gem matches
   #   only plain `{var}` expressions, not RFC 6570 query ones (`{?include}`).
   #
@@ -117,8 +117,8 @@ module StandardMCP
       # answers 4xx; a 5xx raises). `write` is left out when the caller may
       # neither create nor update. nil when the caller has no allowed action on
       # that controller (or none exists). The actions run in-process like a
-      # tool call, so the callbacks and the ACL's `schemas` hook (which reads
-      # `params[:where]`) run too. A where that doesn't hold up raises
+      # tool call, so the callbacks and the Policy (whose `attributes_for` can
+      # read `params[:where]`) run too. A where that doesn't hold up raises
       # Schema::Where::Invalid.
       def attributes(request, entries, name, where = nil)
         entry = entries.find { |candidate| candidate.name == name }

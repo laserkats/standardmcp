@@ -13,8 +13,8 @@ module StandardMCP
     module Output
       module_function
 
-      # +controller+ is an instance from Registry.controller_for, so ACL
-      # methods resolve for the caller. Not cached: each call builds the
+      # +controller+ is an instance from Registry.controller_for, so the
+      # Policies are asked for the caller. Not cached: each call builds the
       # schema, so build once per request and reuse.
       def for(controller, action)
         action = action.to_sym
@@ -34,7 +34,9 @@ module StandardMCP
         model = controller.class.model
         raise ArgumentError, "#{controller.class} has no model" unless model
 
-        includes = controller.send(:normalize_includes, controller.send(:includes_for, model))
+        # read_schema_for takes includes StandardAPI has checked, as
+        # Controller#includes gives them; sanitize_includes is private.
+        includes = controller.send(:sanitize_includes, Schema::Input.includes(controller), model)
         schema = controller.send(:read_schema_for, model, includes)
         # Embedded in the tool's schema, which has its own.
         schema.delete('$schema')
@@ -75,8 +77,8 @@ module StandardMCP
         }
       end
 
-      # The saved record, plus the keys of the submitted attributes the ACL
-      # dropped (only present when there were some).
+      # The saved record, plus the keys of the submitted attributes the
+      # Policy dropped (only present when there were some).
       def written(record)
         schema = show(record)
         schema['properties']['ignored_attributes'] = {

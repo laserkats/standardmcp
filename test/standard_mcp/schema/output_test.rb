@@ -186,13 +186,13 @@ class OutputSchemaTest < ActiveSupport::TestCase
 
     assert_equal Property.column_names, schema['required']
     assert_equal Account.column_names, schema.dig('properties', 'account', 'required')
-    # PhotoACL has excludes, which can leave any column out.
-    assert_empty schema.dig('properties', 'photos', 'items', 'required')
+    # PhotoPolicy leaves internal_path out.
+    assert_equal Photo.column_names - ['internal_path'], schema.dig('properties', 'photos', 'items', 'required')
   end
 
   test "the record is what read_schema_for builds, with the includes optional and no $schema" do
     controller = controller_for(PropertiesController)
-    includes = controller.send(:normalize_includes, controller.send(:includes_for, Property))
+    includes = controller.send(:sanitize_includes, { 'account' => {}, 'photos' => {} }, Property)
     expected = controller.send(:read_schema_for, Property, includes)
 
     schema = record_schema(PropertiesController)

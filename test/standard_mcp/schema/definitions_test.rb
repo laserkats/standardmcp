@@ -1,7 +1,8 @@
 require 'standard_mcp/test_helper'
 
-# schemas_for returns whatever the test sets in .definitions, which is called
-# with the where the controller's params carry (nil when it has none).
+# The Policy's definitions are whatever the test sets in .definitions, which is
+# called with the where the controller's params carry (nil when it has none).
+# Without one they're the Policy's own, which hides rent from the model.
 class SchemaDefinitionsController < ApplicationController
   def self.model
     Property
@@ -9,15 +10,15 @@ class SchemaDefinitionsController < ApplicationController
 
   cattr_accessor :definitions
 
-  def schemas_for(model)
-    return super if self.class.definitions.nil?
+  TestPolicies.use(self, Property) do
+    attribute :rent, if: -> { record&.persisted? }
 
-    where = params[:where]
-    self.class.definitions.respond_to?(:call) ? self.class.definitions.call(model, where) : self.class.definitions
-  end
+    def definitions(defaults, record)
+      returned = SchemaDefinitionsController.definitions
+      return super if returned.nil?
 
-  def property_excludes(_record)
-    { rent: true }
+      returned.respond_to?(:call) ? returned.call(model, params[:where]) : returned
+    end
   end
 end
 
@@ -46,13 +47,29 @@ class SchemaDefinitionsTest < ActiveSupport::TestCase
     assert_nil result.find('rent')
   end
 
-  test "hidden attributes are dropped" do
-    result = definitions([{ name: 'size' }, { name: 'rent' }])
+  test "an attribute the Policy hides from the model is no definition" do
+    result = definitions(nil)
 
-    assert_equal %w[size], result.names
+    assert_includes result.names, 'size'
+    refute_includes result.names, 'rent'
   end
 
-  test "schemas_for is asked for the model, on a controller whose params hold the where" do
+  test "a model with no Policy has no definitions" do
+    unpoliced = Class.new(ActiveRecord::Base) do
+      self.table_name = 'contacts'
+      def self.name = 'Unpoliced'
+    end
+
+    assert_empty StandardMCP::Schema::Definitions.for(controller, unpoliced, nil).entries
+  end
+
+  test "the result keeps the controller bound to the where" do
+    result = definitions(nil, { 'size' => { 'gte' => 1 } })
+
+    assert_equal({ 'size' => { 'gte' => 1 } }, result.controller.params[:where].to_unsafe_h)
+  end
+
+  test "the Policy is asked for the model, on a controller whose params hold the where" do
     where = { 'size' => { 'gte' => 1 } }
     seen = nil
     result = definitions(->(model, passed) { seen = [model, passed.to_unsafe_h]; [] }, where)

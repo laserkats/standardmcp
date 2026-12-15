@@ -3,24 +3,25 @@ require 'json_schemer'
 module StandardMCP
   module Schema
     # The record a write tool sends, as StandardAPI will accept it: the
-    # attributes the ACL permits (`model_attributes`), typed from the columns,
-    # plus the associations the ACL lets a request write through (`nested`).
+    # attributes the model's Policy makes `writable` on the action, typed from
+    # the columns, plus the associations it lets a request write through
+    # (`association ..., writable:`).
     #
-    # StandardAPI's write_schema derives the same from the definitions and
+    # StandardAPI's write_schema derives the same from the Policy and
     # validators, for describe_attributes to show; this one checks the call, so
     # only what is safe to enforce before saving is kept:
     #
     # - unconditional validators only (no `if:`/`unless:`, and `on:` must match
     #   the action), so a rule that depends on the record never rejects a call;
-    # - `required` on create follows the view (a permitted NOT NULL column, or
+    # - `required` on create follows the view (a writable NOT NULL column, or
     #   a presence validator) minus columns that have a default;
     # - ids, timestamps, columns the database fills in and (on update)
-    #   `attr_readonly` columns are not writable, and columns an ACL
-    #   `excludes` hides don't exist.
+    #   `attr_readonly` columns are not writable, and what the Policy
+    #   `assign`s on create is set by the server, not sent.
     #
-    # The ACL is asked without a record, as when StandardAPI renders its
-    # schema, so an `attributes(record)` that varies per record can still drop
-    # a key this accepts (see IgnoredAttributes).
+    # The Policy is asked without a record, as when StandardAPI builds its
+    # schema, so a `writable: { if: }` that reads the record can still drop a
+    # key this accepts (see IgnoredAttributes).
     module Attributes
       NUMBERS = %i[integer bigint float decimal].freeze
       STRINGS = %i[string text citext].freeze
@@ -37,35 +38,47 @@ module StandardMCP
       /x
 
       class << self
-        # Names the ACL permits for +model+ (a String per attribute; entries
-        # such as `{ tags: [] }` count by key). Pass +record+ for an ACL that
-        # decides per record.
-        def permitted(controller, model, record = nil)
-          return [] unless controller.respond_to?(:model_attributes)
-
-          Array.wrap(controller.model_attributes(model, record)).flatten
-            .flat_map { |entry| entry.is_a?(Hash) ? entry.keys : entry }
-            .map(&:to_s).uniq
+        # Names the model's Policy makes writable (a String per attribute) on
+        # +action+: :create, :update, or :nested for a record inside another,
+        # which may be either. Pass +record+, the record being written, to
+        # decide it for that record, as StandardAPI does.
+        def permitted(controller, model, record = nil, action: nil)
+          writable(controller, model, record, action).keys
         end
 
-        # The reflections of +model+ a request may write through (the ACL's
-        # `nested`).
-        def nested(controller, model)
-          return [] unless controller.respond_to?(:model_name)
+        # What the Policy makes writable, as name => what it takes
+        # ({ kind: :scalar | :array | :json | :permit, permit: }), less what it
+        # `assign`s, which the params can't set.
+        def writable(controller, model, record = nil, action = nil)
+          policy = controller.record_policy(record || model)
+          return {} unless policy.policy
 
-          method = "nested_#{controller.model_name(model)}_attributes"
-          return [] unless controller.respond_to?(method, true)
-
-          Array(controller.send(method)).filter_map { |name| model.reflect_on_association(name) }
+          if record
+            policy.writable_attributes.except(*policy.assigned_attribute_names)
+          else
+            on = action == :nested ? %i[create update] : [action == :update ? :update : :create]
+            on.map { |name| writable_on(policy, model, name) }.reduce(:merge)
+          end
         end
 
-        # Every key StandardAPI takes for +model+: permitted attributes and
+        # The reflections of +model+ a request may write through (associations
+        # the Policy declares `writable`) on +action+, as #permitted takes it.
+        def nested(controller, model, action = nil)
+          policy = controller.record_policy(model)
+          on = action == :nested ? %i[create update] : [action == :update ? :update : :create]
+
+          on.flat_map { |name| policy.writable_associations(on: name) }.uniq
+            .filter_map { |name| model.reflect_on_association(name) }
+        end
+
+        # Every key StandardAPI takes for +model+: writable attributes and
         # what the nested associations add (the association, its `<name>_ids`
         # and the foreign key of a belongs_to).
-        def accepted(controller, model, record = nil)
-          keys = permitted(controller, model, record)
+        def accepted(controller, model, record = nil, action: nil)
+          action ||= record&.persisted? ? :update : :create
+          keys = permitted(controller, model, record, action: action)
 
-          nested(controller, model).each do |reflection|
+          nested(controller, model, action).each do |reflection|
             keys << reflection.name.to_s
             keys << "#{reflection.name.to_s.singularize}_ids" if reflection.collection?
             next unless reflection.belongs_to?
@@ -80,12 +93,11 @@ module StandardMCP
         # Attributes a create has to send: permitted, writable and NOT NULL or
         # presence-validated, without a default.
         def required(controller, model)
-          hidden = Input.hidden(controller, model)
           belongs = required_foreign_keys(model)
 
-          permitted(controller, model).filter_map do |name|
+          permitted(controller, model, action: :create).filter_map do |name|
             column = model.columns_hash[name]
-            name if column && !hidden.include?(name) && writable?(model, column, :create) && required?(model, column, belongs)
+            name if column && writable?(model, column, :create) && required?(model, column, belongs)
           end
         end
 
@@ -94,7 +106,6 @@ module StandardMCP
         # attribute is optional). +visited+ holds the models on the path, which
         # stops a cycle of associations from recursing forever.
         def schema(controller, model, action, visited = [model])
-          hidden = Input.hidden(controller, model)
           belongs = required_foreign_keys(model)
           properties = {}
           required = []
@@ -103,11 +114,12 @@ module StandardMCP
             properties['id'] = Input.id_schema(model).merge('description' => 'Existing record to update; omit to create one.')
           end
 
-          permitted(controller, model).each do |name|
-            next if hidden.include?(name)
-
+          writable(controller, model, nil, action).each do |name, takes|
             column = model.columns_hash[name]
-            if column.nil?
+            if takes[:kind] == :permit
+              # A strong parameters permit; StandardAPI applies it.
+              properties[name] = {}
+            elsif column.nil?
               properties[name] = virtual_schema(model, name)
             elsif writable?(model, column, action)
               properties[name] = column_schema(model, column, action)
@@ -115,9 +127,7 @@ module StandardMCP
             end
           end
 
-          nested(controller, model).each do |reflection|
-            next if hidden.include?(reflection.name.to_s)
-
+          nested(controller, model, action).each do |reflection|
             nested_schemas(controller, model, reflection, visited).each { |name, sub| properties[name] ||= sub }
           end
 
@@ -130,8 +140,9 @@ module StandardMCP
         # Why +record+ (the attributes of a create or update, String-keyed)
         # can't be saved, as messages for the agent; empty when it can. The
         # shallow tool schema leaves the record loose, so this holds it to the
-        # typed schema a call at a time: a key the ACL doesn't permit, a value of
-        # the wrong type or outside an enum, a missing required attribute.
+        # typed schema a call at a time: a key the Policy doesn't make
+        # writable, a value of the wrong type or outside an enum, a missing
+        # required attribute.
         # Without it a bad enum value or a nested record that isn't an object
         # would be a server error, and a wrong number a silent 0.
         def errors(controller, action, record)
@@ -146,11 +157,7 @@ module StandardMCP
         # "name (string): Marketing name.", for each attribute a nested record
         # may carry; the shallow schema's stand-in for typing them.
         def lines(controller, model)
-          hidden = Input.hidden(controller, model)
-
-          permitted(controller, model).filter_map do |name|
-            next if hidden.include?(name)
-
+          permitted(controller, model, action: :nested).filter_map do |name|
             column = model.columns_hash[name]
             next if column && !writable?(model, column, :nested)
 
@@ -161,6 +168,29 @@ module StandardMCP
         end
 
         private
+
+        # What the Policy makes writable on +on+ (:create or :update) for the
+        # model, a nil record. Policy::Record#writable_attributes decides the
+        # action from the record, a model being a create, so the update set
+        # comes from the Policy's private writable_for (standardapi PR 108
+        # has no public way to ask for it). Typed as writable_attributes does.
+        def writable_on(policy, model, on)
+          return policy.writable_attributes.except(*policy.assigned_attribute_names) if on == :create
+
+          policy.policy.send(:writable_for, nil, on: :update).each_with_object({}) do |(name, options), writable|
+            next if model.reflect_on_association(name)
+
+            writable[name] = if options.key?(:permit)
+              { kind: :permit, permit: options[:permit] }
+            elsif model.columns_hash[name]&.array
+              { kind: :array }
+            elsif %i[json jsonb].include?(model.type_for_attribute(name).type)
+              { kind: :json }
+            else
+              { kind: :scalar }
+            end
+          end
+        end
 
         # --- columns
 
@@ -310,7 +340,7 @@ module StandardMCP
 
         # The properties StandardAPI reads for a nested association: the
         # association itself, `<name>_ids` for a collection and the foreign
-        # key of a belongs_to (which it takes though the ACL needn't list it).
+        # key of a belongs_to (which it takes when the association is writable).
         def nested_schemas(controller, model, reflection, visited)
           name = reflection.name.to_s
           klass = Input.klass_for(reflection) unless reflection.polymorphic?
@@ -350,7 +380,7 @@ module StandardMCP
           description = [Input.association_description(model, reflection), rule].compact.join(' ')
           unless deep
             attributes = lines(controller, klass)
-            attributes += nested(controller, klass).map { |nested| "#{nested.name} (nested)" }
+            attributes += nested(controller, klass, :nested).map { |nested| "#{nested.name} (nested)" }
             description += " Attributes: id, #{attributes.join('; ')}." if attributes.any?
           end
 

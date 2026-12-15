@@ -36,7 +36,7 @@ class TestAppTest < ActionDispatch::IntegrationTest
     assert_equal account.name, body.first['name']
   end
 
-  test "ACL excludes are not rendered" do
+  test "what a Policy leaves out is not rendered" do
     photo = create(:photo)
 
     get "/photos/#{photo.id}.json"

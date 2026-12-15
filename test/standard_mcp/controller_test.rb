@@ -39,15 +39,17 @@ class McpOnlyAccountsController < ApplicationController
   allow_mcp only: [:index], if: :mcp_request?
 end
 
-# The ACL's schemas hook asks whether the request is MCP's.
+# A Policy that asks whether the request is MCP's (the Policy forwards
+# mcp_request? to its controller).
 class McpWithheldPropertiesController < ApplicationController
   def self.model
     Property
   end
 
-  # An ACL `schemas` hook that tells MCP requests from the app's own.
-  def property_schemas(schemas)
-    schemas.map { |schema| schema[:name] == 'rent' && mcp_request? ? schema.merge(comment: 'Seen by MCP') : schema }
+  TestPolicies.use(self, Property) do
+    attributes_for :mcp_request? do |mcp|
+      attribute :rent, comment: 'Seen by MCP' if mcp
+    end
   end
 end
 
@@ -174,7 +176,7 @@ class ControllerTest < ActiveSupport::TestCase
     refute controller.mcp_request?
   end
 
-  test "mcp_request? is true for the instances the registry builds, so conditions and ACLs agree" do
+  test "mcp_request? is true for the instances the registry builds, so conditions and Policies agree" do
     assert instance_for(AccountsController).mcp_request?
   end
 
@@ -185,18 +187,18 @@ class ControllerTest < ActiveSupport::TestCase
     refute McpOnlyAccountsController.new.tap { |c| c.set_request!(request) }.mcp_request?
   end
 
-  # --- the ACL's schemas hook
+  # --- Policies
 
-  test "an ACL schemas hook can tell an MCP request from the app's own" do
+  test "a Policy can tell an MCP request from the app's own" do
     controller = instance_for(McpWithheldPropertiesController)
-    rent = controller.schemas_for(Property).find { |definition| definition[:name] == 'rent' }
+    rent = controller.record_policy(Property).attributes.find { |definition| definition[:name] == 'rent' }
 
     assert_equal 'Seen by MCP', rent[:comment]
 
     plain = McpWithheldPropertiesController.new
     plain.set_request!(ActionDispatch::Request.new(Rack::MockRequest.env_for('/')))
     refute plain.mcp_request?
-    refute_equal 'Seen by MCP', plain.schemas_for(Property).find { |definition| definition[:name] == 'rent' }[:comment]
+    refute_equal 'Seen by MCP', plain.record_policy(Property).attributes.find { |definition| definition[:name] == 'rent' }[:comment]
   end
 
 end

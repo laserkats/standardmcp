@@ -18,7 +18,7 @@ module Console
   end
 end
 
-# The photo ACL hides internal_path. The resource name is gallery.
+# PhotoPolicy leaves internal_path out. The resource name is gallery.
 class GalleryController < ApplicationController
   allow_mcp only: [:index, :show]
 
@@ -302,8 +302,7 @@ class ResourcesTest < ActiveSupport::TestCase
     request = request_for(WRITES)
     entries = StandardMCP::Resources.entries(StandardMCP::Registry.allowed(request))
     where = { 'size' => { 'gte' => 1 } }
-    PropertiesController.any_instance.expects(:schemas_for).once.with(Property)
-      .returns([{ name: 'size', type: 'integer' }])
+    PropertyPolicy.any_instance.expects(:definitions).once.returns([{ name: 'size', type: 'integer' }])
 
     doc = StandardMCP::Resources.document(request, entries, 'properties', where: where)
 
@@ -357,7 +356,7 @@ class ResourcesTest < ActiveSupport::TestCase
     assert_equal account.id, json['account_id']
   end
 
-  test "excludes are applied to a record" do
+  test "what the Policy leaves out is not in a record" do
     photo = create(:photo, internal_path: '/srv/secret', caption: 'Lobby')
 
     json = read("standardmcp://gallery/#{photo.id}")

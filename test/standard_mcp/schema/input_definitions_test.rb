@@ -141,9 +141,10 @@ class SchemaInputDefinitionsTest < ActiveSupport::TestCase
     klass = Class.new(ApplicationController) do
       define_singleton_method(:model) { model }
       define_singleton_method(:controller_path) { 'uuid_things' }
-      def uuid_thing_attributes(record = nil) = [:owner_id]
-      def uuid_thing_wheres = [:id, :owner_id]
-      def uuid_thing_includes = []
+      TestPolicies.use(self, model, StandardAPI::Policy) do
+        attributes :id, :owner_id, filterable: true
+        attribute :owner_id, writable: true
+      end
     end
     request = ActionDispatch::Request.new(Rack::MockRequest.env_for('/mcp'))
     controller = StandardMCP::Registry.controller_for(klass, request)

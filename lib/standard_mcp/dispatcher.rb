@@ -4,7 +4,7 @@ require 'rack/mock'
 module StandardMCP
   # Runs a StandardAPI controller action in-process and returns what it
   # rendered. `klass.action(name).call(env)` goes through the controller's own
-  # callbacks, so ACL permits, mask_for, excludes, eager loading and the
+  # callbacks, so the Policies, mask_for, eager loading and the
   # jbuilder views apply exactly as they do for a normal HTTP request.
   #
   # The gem doesn't authenticate. The incoming request's credentials
@@ -117,7 +117,7 @@ module StandardMCP
     end
 
     def perform(klass, action, params)
-      # The action doesn't check `include` against the ACL, so none goes in.
+      # The action describes params, not a rendered record, so no `include`.
       params = params.except('include') if action == :write_schema
       id = params.delete('id')
       env = build_env(klass, action, params, id)
@@ -209,7 +209,7 @@ module StandardMCP
       error = error.cause if error.is_a?(ActionView::Template::Error) && error.cause
 
       case error
-      when ActiveRecord::UnkownFilterError then :unknown
+      when ActiveRecord::InvalidFilter then :unknown
       when ActiveRecord::StatementInvalid then :database if database_filter_error?(error.cause)
       when RuntimeError then :unsupported if error.message.start_with?('Not Supported: ')
       end

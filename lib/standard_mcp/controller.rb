@@ -90,7 +90,7 @@ module StandardMCP
     # Whether this request comes from MCP: the in-process request a tool call
     # dispatched (the Dispatcher marks its env with DISPATCHED_ENV), or the
     # throwaway instance `allow_mcp` conditions and the schemas are evaluated
-    # on. Lets ACL code and `allow_mcp if:` conditions tell an agent from the
+    # on. Lets Policies and `allow_mcp if:` conditions tell an agent from the
     # app's own JSON API.
     def mcp_request?
       @standard_mcp_request == true || request&.env&.[](DISPATCHED_ENV) == true

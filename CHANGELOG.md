@@ -7,8 +7,8 @@
   and `StandardMCP::Registry` for finding MCP-enabled controllers and the
   actions allowed for a request.
 - Write tools: `create_<singular>`, `update_<singular>` and `delete_<singular>`
-  for `allow_mcp` controllers, with input schemas from the ACL's permitted
-  attributes (types, comments, enums, validator constraints, required, nested
+  for `allow_mcp` controllers, with input schemas from what the model's Policy
+  makes writable (types, comments, enums, validator constraints, required, nested
   attributes in shallow or deep form), output schemas, `ignored_attributes` for
   keys StandardAPI drops, and database constraint violations as tool errors.
 - `StandardMCP::Endpoint` (a controller concern serving the MCP Streamable HTTP
@@ -46,17 +46,18 @@
   `order`, `include`, the written record and a calculate's `select` and
   `group_by` are loose and point at the describe tools. `config.describe_tool`
   is now `describe_tools`.
-- Calls are checked without a describe call first: `where` keys against the
-  ACL's `wheres` (and its operator lists), a top-level `order` and `include`
-  against the ACL, `select` and `group_by` against the columns, and a written
-  record against the typed schema. Errors say which describe call to make.
+- Calls are checked without a describe call first: `where` keys against what
+  the Policy makes `filterable` (and its operator lists), a top-level `order`
+  and `include` against the Policy, `select` and `group_by` against the
+  filterable columns, and a written record against the typed schema. Errors say which describe call to make.
 - Attributes can depend on the where: `describe_attributes` dispatches the
   controller's `read_schema` and `write_schema` actions in-process (callbacks
-  and authentication run) with the where as `params[:where]`, and `describe_query` and the
-  where checks ask `schemas_for` on a controller bound to it, so the ACL's
-  `schemas` hook (StandardAPI PR 108) can read `params[:where]` and use
-  `mcp_request?`. `describe_query` copies `only_in` and `types` from a
-  definition that carries them. The dispatcher allows `read_schema` for a
+  and authentication run) with the where as `params[:where]`, and
+  `describe_query` and the where checks ask `record_policy(model)` on a
+  controller bound to it, so a Policy's `attributes_for` can read
+  `params[:where]` and use `mcp_request?`. `describe_query` copies `only_in`
+  and `types` from a definition that carries them (a Policy adds them by
+  overriding `definitions`). The dispatcher allows `read_schema` for a
   caller with any allowed MCP action on the controller, and `write_schema` for
   one who may create or update.
 - `config.max_limit` (100 by default) caps the page size of `list_*` apart from
@@ -68,5 +69,15 @@
   follow StandardAPI's read schema (including its `format: uuid` and
   `additionalProperties: false`); the includes a call may ask for are described
   but not required.
-- Builds on standardapi PR 109 (stacked on PR 108) and master's ACL `wheres`;
-  deep mode only offers the keys and operators the ACL's `wheres` permit.
+- StandardAPI 9 (standardapi PR 108): each model's `StandardAPI::Policy`
+  replaces the ACL. What's rendered, `writable` (on create or update, with
+  `if:`/`unless:`), `orderable`, `filterable` and includable comes from
+  `record_policy`; an attribute the Policy doesn't declare is absent from every
+  schema, description and response, so `read_schema` no longer describes a
+  column an ACL's `excludes` hid. What a Policy `assign`s isn't accepted as
+  input, and what's writable without rendering is. Deep mode only offers the
+  keys and operators the Policy makes filterable. `describe_query` lists a
+  `computed` include as `{"name": ..., "kind": "computed"}`. Lint follows
+  includes into the included models' own Policies. Requires Ruby 3.3, and
+  activerecord-sort 9 and activerecord-filter 10 (pinned to their release
+  branches until released).

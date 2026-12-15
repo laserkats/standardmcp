@@ -4,7 +4,7 @@ require 'rack/mock'
 module StandardMCP
   # Runs a StandardAPI controller action in-process and returns what it
   # rendered. `klass.action(name).call(env)` goes through the controller's own
-  # callbacks, so ACL permits, mask_for, excludes, eager loading and the
+  # callbacks, so the Policies, mask_for, eager loading and the
   # jbuilder views apply exactly as they do for a normal HTTP request.
   #
   # The gem doesn't authenticate. The incoming request's credentials
@@ -34,7 +34,9 @@ module StandardMCP
       calculate: 'GET',
       create: 'POST',
       update: 'PATCH',
-      destroy: 'DELETE'
+      destroy: 'DELETE',
+      read_schema: 'GET',
+      write_schema: 'GET'
     }.freeze
 
     # Env entries copied verbatim from the MCP request when present.
@@ -87,9 +89,21 @@ module StandardMCP
     end
 
     # Whether +call+ would let +action+ through, for work that must only
-    # happen once it is allowed (call still checks).
+    # happen once it is allowed (call still checks). `read_schema` and
+    # `write_schema`, which back `describe_attributes`, are allowed with any
+    # allowed action on the controller, the condition under which the describe
+    # tools list it; `write_schema` also needs create or update, as it describes
+    # what those accept.
     def allowed?(klass, action)
-      METHODS.key?(action.to_sym) && Registry.controller_for(klass, request).mcp_actions_allowed.include?(action.to_sym)
+      action = action.to_sym
+      return false unless METHODS.key?(action)
+
+      allowed = Registry.controller_for(klass, request).mcp_actions_allowed
+      case action
+      when :read_schema then allowed.any?
+      when :write_schema then (allowed & %i[create update]).any?
+      else allowed.include?(action)
+      end
     end
 
     private
@@ -103,6 +117,8 @@ module StandardMCP
     end
 
     def perform(klass, action, params)
+      # The action describes params, not a rendered record, so no `include`.
+      params = params.except('include') if action == :write_schema
       id = params.delete('id')
       env = build_env(klass, action, params, id)
 
@@ -140,6 +156,9 @@ module StandardMCP
       env['rack.session'] = detached_session(env)
 
       env.merge!(StandardMCP.config.dispatch_env.call(request) || {})
+      # Last, so dispatch_env can't drop it.
+      env[DISPATCHED_ENV] = true
+      env
     end
 
     # Reading through the cookie works because the outer session is
@@ -190,7 +209,7 @@ module StandardMCP
       error = error.cause if error.is_a?(ActionView::Template::Error) && error.cause
 
       case error
-      when ActiveRecord::UnkownFilterError then :unknown
+      when ActiveRecord::InvalidFilter then :unknown
       when ActiveRecord::StatementInvalid then :database if database_filter_error?(error.cause)
       when RuntimeError then :unsupported if error.message.start_with?('Not Supported: ')
       end

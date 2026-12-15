@@ -5,8 +5,19 @@ class IgnoredNestedController < ApplicationController
     Property
   end
 
-  def nested_property_attributes
-    [:photos, :account]
+  TestPolicies.use(self, Property) do
+    association :account, writable: true
+  end
+end
+
+# A big property's size can't be changed.
+class IgnoredSizeController < ApplicationController
+  def self.model
+    Property
+  end
+
+  TestPolicies.use(self, Property) do
+    attribute :size, writable: { unless: -> { record&.persisted? && record.size.to_i > 100 } }
   end
 end
 
@@ -21,7 +32,7 @@ class IgnoredAttributesTest < ActiveSupport::TestCase
     StandardMCP::IgnoredAttributes.for(controller(klass), klass.model, record, submitted)
   end
 
-  test "keys the ACL permits, and the nested association and its ids, are not ignored" do
+  test "keys the Policy makes writable, and the nested association and its ids, are not ignored" do
     assert_empty ignored({ 'name' => 'x', 'size' => 1, 'account_id' => 1, 'photos' => [], 'photo_ids' => [1] })
   end
 
@@ -53,18 +64,24 @@ class IgnoredAttributesTest < ActiveSupport::TestCase
     assert_equal %w[account.nope], ignored
   end
 
-  test "the ACL is asked about the record given" do
+  test "the Policy is asked about the record given" do
     seen = []
-    PropertiesController.any_instance.stubs(:model_attributes).with { |model, record| seen << [model, record]; true }.returns([:name])
+    PropertyPolicy.any_instance.stubs(:writable_attributes).with { |record| seen << record; true }.returns({ 'name' => { kind: :scalar } })
     property = Property.new
 
-    ignored({ 'name' => 'x', 'size' => 1 }, property)
-
-    assert_equal [[Property, property]], seen
+    assert_equal %w[size], ignored({ 'name' => 'x', 'size' => 1 }, property)
+    assert_equal [property], seen.uniq
   end
 
-  test "an ACL that fails yields nothing rather than failing the write" do
-    PropertiesController.any_instance.stubs(:model_attributes).raises(RuntimeError)
+  test "a writable condition that reads the record decides for that record" do
+    big = create(:property, size: 1000)
+
+    assert_empty ignored({ 'size' => 1 }, Property.new, IgnoredSizeController)
+    assert_equal %w[size], ignored({ 'size' => 1 }, big, IgnoredSizeController)
+  end
+
+  test "a Policy that fails yields nothing rather than failing the write" do
+    PropertyPolicy.any_instance.stubs(:writable_attributes).raises(RuntimeError)
 
     assert_empty ignored({ 'name' => 'x', 'nope' => 1 })
   end

@@ -3,7 +3,7 @@ require 'json'
 module StandardMCP
   # What a client would be sent, without a client: the server instructions,
   # `tools/list` and the resource templates for a synthetic request that carries only the headers given.
-  # Per-request ACLs and `allow_mcp` conditions see those headers and nothing
+  # Policies and `allow_mcp` conditions see those headers and nothing
   # else (no session, no cookies unless one is passed), so a tool hidden behind
   # `current_user` shows up once an Authorization header resolves one.
   module Preview

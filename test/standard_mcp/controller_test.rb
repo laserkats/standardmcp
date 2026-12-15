@@ -34,6 +34,25 @@ class McpParentAccountsController <ApplicationController
   allow_mcp only: [:index]
 end
 
+# Only for requests MCP makes, as the registry builds them.
+class McpOnlyAccountsController < ApplicationController
+  allow_mcp only: [:index], if: :mcp_request?
+end
+
+# A Policy that asks whether the request is MCP's (the Policy forwards
+# mcp_request? to its controller).
+class McpWithheldPropertiesController < ApplicationController
+  def self.model
+    Property
+  end
+
+  TestPolicies.use(self, Property) do
+    attributes_for :mcp_request? do |mcp|
+      attribute :rent, comment: 'Seen by MCP' if mcp
+    end
+  end
+end
+
 class McpChildAccountsController < McpParentAccountsController
   allow_mcp only: [:show]
 end
@@ -136,6 +155,50 @@ class ControllerTest < ActiveSupport::TestCase
   test "multiple rules union" do
     request = ActionDispatch::Request.new(Rack::MockRequest.env_for('/'))
     assert_equal [:index, :show], StandardMCP::Registry.controller_for(PropertiesController, request).mcp_actions_allowed
+  end
+
+  # --- mcp_request?
+
+  test "mcp_request? is true for the request a tool call dispatched" do
+    plain = AccountsController.new
+    plain.set_request!(ActionDispatch::Request.new(Rack::MockRequest.env_for('/')))
+    refute plain.mcp_request?
+
+    dispatched = AccountsController.new
+    dispatched.set_request!(ActionDispatch::Request.new(Rack::MockRequest.env_for('/', StandardMCP::DISPATCHED_ENV => true)))
+    assert dispatched.mcp_request?
+  end
+
+  test "only true counts as dispatched" do
+    controller = AccountsController.new
+    controller.set_request!(ActionDispatch::Request.new(Rack::MockRequest.env_for('/', StandardMCP::DISPATCHED_ENV => 'yes')))
+
+    refute controller.mcp_request?
+  end
+
+  test "mcp_request? is true for the instances the registry builds, so conditions and Policies agree" do
+    assert instance_for(AccountsController).mcp_request?
+  end
+
+  test "an allow_mcp condition can ask whether the request is MCP's" do
+    request = ActionDispatch::Request.new(Rack::MockRequest.env_for('/'))
+
+    assert_equal [:index], StandardMCP::Registry.controller_for(McpOnlyAccountsController, request).mcp_actions_allowed
+    refute McpOnlyAccountsController.new.tap { |c| c.set_request!(request) }.mcp_request?
+  end
+
+  # --- Policies
+
+  test "a Policy can tell an MCP request from the app's own" do
+    controller = instance_for(McpWithheldPropertiesController)
+    rent = controller.record_policy(Property).attributes.find { |definition| definition[:name] == 'rent' }
+
+    assert_equal 'Seen by MCP', rent[:comment]
+
+    plain = McpWithheldPropertiesController.new
+    plain.set_request!(ActionDispatch::Request.new(Rack::MockRequest.env_for('/')))
+    refute plain.mcp_request?
+    refute_equal 'Seen by MCP', plain.record_policy(Property).attributes.find { |definition| definition[:name] == 'rent' }[:comment]
   end
 
 end

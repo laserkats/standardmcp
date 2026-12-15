@@ -1,7 +1,8 @@
 require 'standard_mcp/test_helper'
 require 'rake'
 
-# Account with `notes` hidden by the ACL: nothing it exposes is uncommented.
+# Account with `notes` left out of its Policy, and nothing to include:
+# nothing it exposes is uncommented.
 class LintHidingController < ApplicationController
   allow_mcp
 
@@ -9,8 +10,8 @@ class LintHidingController < ApplicationController
     Account
   end
 
-  def account_excludes(record = nil)
-    { notes: true }
+  TestPolicies.use(self, Account) do
+    remove :notes, :properties
   end
 end
 
@@ -22,8 +23,9 @@ class LintNestedController < ApplicationController
     Property
   end
 
-  def property_includes
-    []
+  TestPolicies.use(self, Property) do
+    remove :account, :photos
+    writable :photos
   end
 end
 
@@ -112,8 +114,10 @@ class LintTest < ActiveSupport::TestCase
   test "models reached through includes are checked" do
     StandardMCP::Registry.stubs(:controllers).returns([ContactsController])
 
-    # contacts include :account, which isn't served by any controller here
-    assert_equal %w[accounts.notes], tuples(lint)
+    # contacts include account, which isn't served by any controller here,
+    # and what can be included of an account is up to AccountPolicy: its
+    # properties, and theirs, photos.
+    assert_equal %w[accounts.notes photos.caption], tuples(lint)
   end
 
   test "models reached through nested attributes are checked" do
@@ -123,7 +127,7 @@ class LintTest < ActiveSupport::TestCase
     assert_equal %w[photos.caption], tuples(findings)
   end
 
-  test "columns the ACL excludes are not exposed" do
+  test "columns the Policy leaves out are not exposed" do
     StandardMCP::Registry.stubs(:controllers).returns([LintHidingController])
 
     assert_empty lint
@@ -144,7 +148,7 @@ class LintTest < ActiveSupport::TestCase
   test "the report is grouped by table and ends with a summary" do
     lint
 
-    assert_includes @io.string, 'ACLs are evaluated for an anonymous request'
+    assert_includes @io.string, 'Policies are evaluated for an anonymous request'
     assert_includes @io.string, "accounts (Account)\n  notes has no comment\n"
     assert_includes @io.string, "photos (Photo)\n  caption has no comment\n"
     assert_match(/^Summary: 2 missing comments \(2 columns\) across 4 tables checked$/, @io.string)

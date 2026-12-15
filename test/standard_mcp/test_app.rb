@@ -38,7 +38,8 @@ ActionView::Template.register_template_handler :jbuilder, JbuilderHandler
 # Test Application Models
 require 'standard_mcp/test_app/models'
 
-# Test Application Controllers
+# Test Application Policies and Controllers
+require 'standard_mcp/test_app/policies'
 require 'standard_mcp/test_app/controllers'
 
 # The Railtie's to_prepare ran before ApplicationController existed.

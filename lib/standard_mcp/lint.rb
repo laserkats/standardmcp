@@ -4,14 +4,14 @@ module StandardMCP
   # or column without one is context the model never sees.
   #
   # What is checked is every model an MCP-enabled controller serves, plus the
-  # models reachable from it through its permitted includes and nested
-  # attributes. A column counts as exposed unless the ACL's `excludes` hides it
-  # (StandardAPI renders, filters and orders by every other column), minus
-  # `config.lint_ignore_columns` (id and the timestamps by default).
+  # models reachable from it through the associations its Policy lets a
+  # request include or write. A column counts as exposed when the model's
+  # Policy renders it, minus `config.lint_ignore_columns` (id and the
+  # timestamps by default).
   #
-  # ACL methods depend on the request, so they are evaluated for an anonymous
-  # one: what only some callers see (an `if:` on `allow_mcp` doesn't matter,
-  # every MCP-enabled controller is checked) may differ.
+  # Policies can depend on the request, so they are evaluated for an
+  # anonymous one: what only some callers see (an `if:` on `allow_mcp` doesn't
+  # matter, every MCP-enabled controller is checked) may differ.
   module Lint
     # kind is :database, :table or :column; table and column are nil where they
     # don't apply; model names the (first) model that exposes the table.
@@ -84,24 +84,28 @@ module StandardMCP
         exposed.sort.to_h
       end
 
-      # +tree+ is the permitted include tree below +model+ (pruned of what the
-      # ACL hides). +nesting+ is the models written through on the way here,
-      # which also stops nested attributes that loop back; nil once the path
-      # went through an include, since a record that is only read can't be
-      # written through (the nested attributes of an included model don't count).
-      def visit(controller, model, tree, exposed, nesting)
+      # +tree+ is what can be included of +model+; what can be included of an
+      # included model is its own Policy's. +nesting+ is the models written
+      # through on the way here, which also stops nested attributes that loop
+      # back; nil once the path went through an include, since a record that
+      # is only read can't be written through (the nested attributes of an
+      # included model don't count). +seen+ stops includes that loop back.
+      def visit(controller, model, tree, exposed, nesting, seen = [])
         return unless model.table_exists?
 
         entry = exposed[model.table_name] ||= { model: model, columns: [] }
         entry[:columns] |= model.column_names - Schema::Input.hidden(controller, model)
+        seen += [model]
 
-        tree.each do |name, subtree|
+        tree.each_key do |name|
           klass = related_class(model.reflect_on_association(name))
-          visit(controller, klass, subtree, exposed, nil) if klass
+          next if klass.nil? || seen.include?(klass)
+
+          visit(controller, klass, Schema::Input.includes(controller, klass), exposed, nil, seen)
         end
         return unless nesting
 
-        Schema::Attributes.nested(controller, model).each do |reflection|
+        Schema::Attributes.nested(controller, model, :nested).each do |reflection|
           klass = related_class(reflection)
           visit(controller, klass, {}, exposed, nesting + [model]) if klass && !nesting.include?(klass)
         end
@@ -119,7 +123,7 @@ module StandardMCP
 
       def report(io, findings, exposed, ignore)
         io.puts 'StandardMCP comment lint'
-        io.puts 'ACLs are evaluated for an anonymous request; per-request ACLs may expose more to some callers.'
+        io.puts 'Policies are evaluated for an anonymous request; ones that vary by requester may expose more to some callers.'
         io.puts "Ignored columns: #{ignore.join(', ')}" if ignore.any?
         io.puts
 

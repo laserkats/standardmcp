@@ -1,6 +1,5 @@
 class ApplicationController < ActionController::Base
   include StandardAPI::Controller
-  include StandardAPI::AccessControlList
 
   helper_method :serialize_attribute
 
